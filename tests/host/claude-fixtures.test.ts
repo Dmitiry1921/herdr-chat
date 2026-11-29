@@ -58,6 +58,8 @@ test("claude fixture main.jsonl (no session-state events): text, a bash ask, Wri
     assert.equal(notices.length, 1, "one MCP notice across all turns");
     assert.match(notices[0].text, /\nplugin:plugin-b:server-h: failed to connect(\n|$)/);
     assert.doesNotMatch(notices[0].text, /Remote Docs/);
+    // claude.ai connectors never signed in to the CLI are not failures of the user's setup.
+    assert.doesNotMatch(notices[0].text, /claude\.ai/);
     h.artifact("claude-fixture-main");
   } finally {
     await h.stop();
