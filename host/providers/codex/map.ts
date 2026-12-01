@@ -60,16 +60,16 @@ export function unwrapAppPrompt(text: string): string {
   return [...files, m[2]!.trim()].filter(Boolean).join("\n");
 }
 
-export function userContent(content: unknown, readImage?: (p: string) => ImageBlock | null): { text: string; images: number; imageBlocks: ImageBlock[]; skill?: SkillRef } {
+export function userContent(content: unknown, readImage?: (p: string) => ImageBlock | null): { text: string; images: number; imageBlocks: ImageBlock[]; skills?: SkillRef[] } {
   const parts: Rec[] = Array.isArray(content) ? content : [];
   const texts: string[] = [];
   const imageBlocks: ImageBlock[] = [];
   let images = 0;
-  let skill: SkillRef | undefined;
+  const skills: SkillRef[] = [];
   for (const p of parts) {
     if (!p || typeof p !== "object") continue;
     if (p.type === "text" && typeof p.text === "string") texts.push(p.text);
-    else if (p.type === "skill" && typeof p.name === "string" && !skill) skill = { name: p.name, command: p.name, ...(typeof p.path === "string" ? { path: p.path } : {}) };
+    else if (p.type === "skill" && typeof p.name === "string" && !skills.some((s) => s.name === p.name)) skills.push({ name: p.name, command: p.name, ...(typeof p.path === "string" ? { path: p.path } : {}) });
     else if (p.type === "localImage") {
       images++;
       const b = typeof p.path === "string" ? readImage?.(p.path) : null;
@@ -81,13 +81,13 @@ export function userContent(content: unknown, readImage?: (p: string) => ImageBl
     }
   }
   let text = unwrapAppPrompt(texts.join("\n"));
-  // The text names the skill as `$name` (buildInput, like Codex's TUI): the pill shows it.
-  if (skill) {
-    const lead = `$${skill.name}`;
-    const t = text.trimStart();
-    if (t === lead || t.startsWith(lead + " ") || t.startsWith(lead + "\n")) text = t.slice(lead.length).trim();
+  // The text names its skills first as `$name` (buildInput, like Codex's TUI): the pills show them.
+  for (;;) {
+    const m = /^\$(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (!m || !skills.some((s) => s.name === m[1])) break;
+    text = (m[2] ?? "").trim();
   }
-  return { text, images, imageBlocks, ...(skill ? { skill } : {}) };
+  return { text, images, imageBlocks, ...(skills.length ? { skills } : {}) };
 }
 
 /** What a tool card shows as its arguments (the item without its state). */
@@ -357,7 +357,7 @@ export class CodexMapper {
         const u = userContent(item.content, this.opts.readImage);
         const clientId = this.opts.history ? undefined : str(item.clientId);
         out.push({
-          type: "user_message", text: u.text, images: u.images, ...(u.imageBlocks.length ? { imageBlocks: u.imageBlocks } : {}), ...(u.skill ? { skill: u.skill } : {}),
+          type: "user_message", text: u.text, images: u.images, ...(u.imageBlocks.length ? { imageBlocks: u.imageBlocks } : {}), ...(u.skills ? { skills: u.skills } : {}),
           ...(this.opts.history ? { source: this.isChild(thread) ? ("extension" as const) : ("composer" as const) } : {}), ...(clientId ? { clientId } : {}),
         });
         return this.stamp(thread, out);

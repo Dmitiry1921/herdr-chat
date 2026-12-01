@@ -28,7 +28,19 @@ const TURN_START_MS = scenario.turnStartMs ?? 600;
 const STATES = process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS === "1" && scenario.sessionStates !== false;
 const resumeId = flag("--resume");
 const sessionId = resumeId && !argv.includes("--fork-session") ? resumeId : flag("--session-id") ?? randomUUID();
-let model = flag("--model") ?? "default";
+// Without --model, the CLI starts on its configured model: settings' env.ANTHROPIC_MODEL, the process env, then
+// settings' model. Settings: the user's, then the project's (.claude/settings.json in the cwd) over them.
+const readSettings = (file) => {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) ?? {};
+  } catch {
+    return {};
+  }
+};
+const userSettings = readSettings(join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "settings.json"));
+const projectSettings = readSettings(join(process.cwd(), ".claude", "settings.json"));
+const settings = { ...userSettings, ...projectSettings, env: { ...userSettings.env, ...projectSettings.env } };
+let model = flag("--model") || settings.env?.ANTHROPIC_MODEL || process.env.ANTHROPIC_MODEL || settings.model || "default";
 let permissionMode = flag("--permission-mode") ?? "default";
 let effort = flag("--effort") ?? null;
 
@@ -170,7 +182,13 @@ function textOf(content) {
   return typeof content === "string" ? content : Array.isArray(content) ? content.filter((b) => b.type === "text").map((b) => b.text).join("\n") : "";
 }
 const fill = (s, ctx) => String(s).replace(/\{prompt\}/g, ctx.prompt).replace(/\{steers\}/g, ctx.steered.join(" / ")).replace(/\{model\}/g, model).replace(/\{effort\}/g, effort ?? "default").replace(/\{mode\}/g, permissionMode).replace(/\{cwd\}/g, realCwd);
-const fillDeep = (v, ctx) => JSON.parse(fill(JSON.stringify(v ?? {}), ctx));
+// Each string filled where it is, not the JSON text: a Windows cwd's backslashes would break the JSON.
+const fillDeep = (v, ctx) => {
+  if (typeof v === "string") return fill(v, ctx);
+  if (Array.isArray(v)) return v.map((x) => fillDeep(x, ctx));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillDeep(x, ctx)]));
+  return v ?? {};
+};
 
 function openMessage() {
   if (current) return current;

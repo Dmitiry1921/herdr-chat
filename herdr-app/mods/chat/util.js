@@ -3,6 +3,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { appHome, settings } from "herdr";
+import { randomBytes, randomUUID } from "crypto";
 
 export const MOD = "chat"; // the folder: mods/chat (also the pane title)
 export const icon = (name, size = 14) => svg(`mods/${MOD}/icons/${name}.svg`).size(size).flex_none();
@@ -16,9 +17,9 @@ export const spinner = (size = 12, color) => {
 };
 // An agent's mark: Herdr's program icons (copied into icons/providers/).
 // Pi's is one color (tinted like text); the others keep their colors.
-const FULL_COLOR = new Set(["claude", "codex", "deepseek"]);
+const FULL_COLOR = new Set(["claude", "codex", "agy", "deepseek"]);
 // The agents a chat can run (host/providers/index.ts has the same ids): name and icon.
-export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", deepseek: "DeepSeek" }; // until the host says (state.providerName)
+export const PROVIDER_NAMES = { pi: "Pi", claude: "Claude Code", codex: "Codex", agy: "Antigravity", deepseek: "DeepSeek" }; // until the host says (state.providerName)
 export const PROVIDERS = Object.keys(PROVIDER_NAMES);
 // A chat opened with no agent named (a layout block `{mod: "chat"}`) and no registry entry.
 export const DEFAULT_PROVIDER = "pi";
@@ -26,6 +27,20 @@ export function providerIcon(provider, size = 14) {
   if (!PROVIDERS.includes(provider)) return icon("terminal", size).flex_none();
   const path = `mods/${MOD}/icons/providers/${provider}.svg`;
   return (FULL_COLOR.has(provider) ? image(path) : svg(path)).size(size).flex_none();
+}
+
+// The app's UI zoom: window pt per layout px. Elements take layout px (w(), h(),
+// top()…), but what the window reports back is in window pt: on_size_change
+// sizes, and a pointer or wheel event's position, bounds and delta. Every such
+// value that goes back into layout is divided by this where it's read (#28).
+// settings().zoom is the zoom the app applies (an invalid value in
+// settings.json reads 1, as the app falls back to), and it changes before the
+// render that lays out at the new zoom, so a size reported later is always in
+// the zoom read then. Measured against a 100 px probe at 0.9, 1.1, 1.2, 1.5 and
+// on changes at runtime: equal every time.
+export function uiScale() {
+  const z = Number(settings()?.zoom);
+  return z > 0 && Number.isFinite(z) ? z : 1;
 }
 
 export function monoFont() {
@@ -152,10 +167,38 @@ export function absTime(ts) {
 
 export const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
+// Paths with either separator (Windows writes \, and C:/… works there too) compared as /-paths;
+// with a drive letter, case aside, as Windows does.
+const slashed = (p) => String(p ?? "").replace(/\\/g, "/");
+const fold = (p) => (/^[A-Za-z]:\//.test(p) ? p.toLowerCase() : p);
+/** Whether `p` is `dir` or under it, and the rest after it ("" for `dir` itself), else null; both with either separator. */
+function under(p, dir) {
+  const a = slashed(p), d = slashed(dir).replace(/\/+$/, "");
+  if (!d) return null;
+  if (fold(a) === fold(d)) return "";
+  return fold(a).startsWith(fold(d) + "/") ? a.slice(d.length + 1) : null;
+}
+/** A path's last part, with either separator. */
+export const baseName = (p) => slashed(p).split("/").pop();
+
+// `n` random hex digits. Buffer.toString("hex") comes back empty in the app's runtime on Windows (Herdr 0.1.18):
+// randomUUID there, else Math.random (ids, not secrets).
+export function hexId(n) {
+  let s = "";
+  try {
+    s = randomBytes(Math.ceil(n / 2)).toString("hex");
+  } catch {}
+  if (s.length < n) try {
+    s = randomUUID().replace(/-/g, "");
+  } catch {}
+  while (s.length < n) s += Math.random().toString(16).slice(2);
+  return s.slice(0, n);
+}
+
 // A path under the app home, relative to it (what image() takes), else null.
 export function homeRel(p, appHomeDir) {
-  const home = appHomeDir.replace(/\/$/, "") + "/";
-  return p?.startsWith(home) ? p.slice(home.length) : null;
+  const rel = p ? under(p, appHomeDir) : null;
+  return rel ? rel : null;
 }
 
 // An image file as a w×h thumbnail that enlarges on click (`c`: the render context), or null when
@@ -178,16 +221,16 @@ export function fileChip(id, label, t) {
 
 // A folder for a list row: under home as ~/…, a long one as …/its last two parts.
 export function tildePath(p, homeDir) {
-  const h = homeDir?.replace(/\/$/, "");
-  const t = h && (p === h || p.startsWith(h + "/")) ? "~" + p.slice(h.length) : p;
+  const rest = homeDir ? under(p, homeDir) : null;
+  const t = rest === null ? p : rest ? `~/${rest}` : "~";
   if (t.length <= 36) return t;
-  return "…/" + t.split("/").filter(Boolean).slice(-2).join("/");
+  return "…/" + slashed(t).split("/").filter(Boolean).slice(-2).join("/");
 }
 
 export function shortPath(p, cwd) {
   if (!p) return "";
-  if (cwd && p.startsWith(cwd + "/")) return p.slice(cwd.length + 1);
-  return p;
+  const rest = cwd ? under(p, cwd) : null;
+  return rest ? rest : p;
 }
 
 // `<hc from="t7 name">text</hc>` → {from, text} (hc send's envelope).
@@ -196,10 +239,15 @@ export function unwrapHc(text) {
   return m ? { from: m[1], text: m[2] } : { from: null, text: text ?? "" };
 }
 
-// A user message as the person would type it again: a skill's `/command`, then the text.
+// The skills a user message ran, in order (a host before v3.8 sends one, as `skill`).
+export function skillsOf(it) {
+  return it?.skills ?? (it?.skill ? [it.skill] : []);
+}
+
+// A user message as the person would type it again: its skills' `/command`s, then the text.
 export function typedText(it, text = it?.text ?? "") {
-  const s = it?.skill;
-  return s ? `/${s.command}${text ? ` ${text}` : ""}` : text;
+  const lead = skillsOf(it).map((s) => `/${s.command}`).join(" ");
+  return lead ? `${lead}${text ? ` ${text}` : ""}` : text;
 }
 
 export function message(e) {

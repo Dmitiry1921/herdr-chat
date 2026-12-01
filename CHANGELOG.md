@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.7.0](https://github.com/ChmaraX/herdr-chat/compare/v0.6.0...v0.7.0) (2026-11-27)
+
+
+### Features
+
+* **agy:** add Antigravity CLI provider via ACP ([#50](https://github.com/ChmaraX/herdr-chat/issues/50)) ([aef04ec](https://github.com/ChmaraX/herdr-chat/commit/aef04ec4803c42edf6992a579ed52d559e1b8fc2))
+* **box:** box run --script-file runs a script from outside the worktree ([#55](https://github.com/ChmaraX/herdr-chat/issues/55)) ([2bc8de7](https://github.com/ChmaraX/herdr-chat/commit/2bc8de76f3a93ead98e0a71b11fd9a9897852877))
+* **chat:** expand a bash permission's full command on click ([#60](https://github.com/ChmaraX/herdr-chat/issues/60)) ([754b25a](https://github.com/ChmaraX/herdr-chat/commit/754b25af24d80b17cec2bcbcb15db121fd192458))
+* **claude:** name the model opusplan is using, follow the permission mode ([#59](https://github.com/ChmaraX/herdr-chat/issues/59)) ([94df4f9](https://github.com/ChmaraX/herdr-chat/commit/94df4f9ceeecb7fccb8381310e485381cf562ea4))
+* **new-chat:** Terminal entry, hide uninstalled agents, fit dialog ([#58](https://github.com/ChmaraX/herdr-chat/issues/58)) ([38260e2](https://github.com/ChmaraX/herdr-chat/commit/38260e20c747380941efa93890ee816dcfea147b))
+* run on Windows (Git Bash install) ([#62](https://github.com/ChmaraX/herdr-chat/issues/62)) ([b069440](https://github.com/ChmaraX/herdr-chat/commit/b0694403bd259df6b997e90376ea5e4ecc921d81))
+
+
+### Bug Fixes
+
+* **chat:** a dialog with a multi-line title keeps its options and the chat in view ([#52](https://github.com/ChmaraX/herdr-chat/issues/52)) ([7c18b61](https://github.com/ChmaraX/herdr-chat/commit/7c18b61b8420c56a6be2dc1d97cbdd327000b5b9))
+* **chat:** a restart keeps the conversation on screen, its pin, and loads sessions over 8 MiB ([#67](https://github.com/ChmaraX/herdr-chat/issues/67)) ([7226faa](https://github.com/ChmaraX/herdr-chat/commit/7226faadd2e33bc4872601618a38ad8828424009))
+* **chat:** restore draft to composer when a sent message is rejected ([#54](https://github.com/ChmaraX/herdr-chat/issues/54)) ([ccd864e](https://github.com/ChmaraX/herdr-chat/commit/ccd864ed2d8439a23335163c80b3c50b80cd0fbc))
+* **chat:** the plan card's reason field asks what should change ([#41](https://github.com/ChmaraX/herdr-chat/issues/41)) ([bf4ed58](https://github.com/ChmaraX/herdr-chat/commit/bf4ed586d5764e3f830231167f096ca03ced6908))
+* **claude:** a Code Mode session isn't taken over by a chat, which Claude Code would refuse ([#39](https://github.com/ChmaraX/herdr-chat/issues/39)) ([044ec6d](https://github.com/ChmaraX/herdr-chat/commit/044ec6d1eecad448a0db7ed815781cf03d2b42bb))
+* **claude:** display configured ANTHROPIC_MODEL and settings model ([#49](https://github.com/ChmaraX/herdr-chat/issues/49)) ([ad9ed39](https://github.com/ChmaraX/herdr-chat/commit/ad9ed399daa5e74e1ddf6331441b15a676b5cec4))
+* **install:** preserve symlinks when editing keys.json and layouts ([#48](https://github.com/ChmaraX/herdr-chat/issues/48)) ([176ec38](https://github.com/ChmaraX/herdr-chat/commit/176ec381087573bcb62789f92a3bab09c37245b9))
+* **new-chat:** the update question no longer blocks the app or stacks ([#40](https://github.com/ChmaraX/herdr-chat/issues/40)) ([14fd564](https://github.com/ChmaraX/herdr-chat/commit/14fd56414e0c419b1a7f0575efa3401c8681fdaf))
+* **update:** chats restart onto an update as they are opened, not all at once ([#68](https://github.com/ChmaraX/herdr-chat/issues/68)) ([2184996](https://github.com/ChmaraX/herdr-chat/commit/2184996f6a40297f4ccf818d60726d108c0da089))
+
+
+### Performance Improvements
+
+* **chat:** open new chats faster, Codex ready before model/list ([#61](https://github.com/ChmaraX/herdr-chat/issues/61)) ([6f0e8f9](https://github.com/ChmaraX/herdr-chat/commit/6f0e8f9c33b5a68823d166f53645ad4622ec50f2))
+
+## [0.6.0](https://github.com/ChmaraX/herdr-chat/compare/v0.5.0...v0.6.0) (2026-11-21)
+
+
+### Features
+
+* **chat:** a message can run several skills, every pill on Pi, Claude Code and Codex ([#35](https://github.com/ChmaraX/herdr-chat/issues/35)) ([914c7ec](https://github.com/ChmaraX/herdr-chat/commit/914c7ec66a7d9585789d8a754374aa6ee04364be))
+* run on Linux (follow-up to [#30](https://github.com/ChmaraX/herdr-chat/issues/30)) ([#45](https://github.com/ChmaraX/herdr-chat/issues/45)) ([1393101](https://github.com/ChmaraX/herdr-chat/commit/1393101b7d6faf6b55978defbfd4f53937e992d2))
+
+
+### Bug Fixes
+
+* **chat:** Continue as chat and New chat say why they can't in another machine's space (follow-up to [#31](https://github.com/ChmaraX/herdr-chat/issues/31)) ([#44](https://github.com/ChmaraX/herdr-chat/issues/44)) ([ca9a2b8](https://github.com/ChmaraX/herdr-chat/commit/ca9a2b86f2747ae337560bbea0e097408d8bb067))
+* **chat:** Continue as chat finds an agent its terminal's own command started (follow-up to [#32](https://github.com/ChmaraX/herdr-chat/issues/32)) ([#43](https://github.com/ChmaraX/herdr-chat/issues/43)) ([1308ddc](https://github.com/ChmaraX/herdr-chat/commit/1308ddc2e13d5536eb9f3fb42012a4746a7e361c))
+* **chat:** the chat scrolls evenly at any UI zoom (follow-up to [#33](https://github.com/ChmaraX/herdr-chat/issues/33)) ([#42](https://github.com/ChmaraX/herdr-chat/issues/42)) ([07a8b11](https://github.com/ChmaraX/herdr-chat/commit/07a8b11c143d852ca66dc7ede2890221ce23c272))
+* **host:** one host process per chat: a second host of a chat refuses, and restarts start one ([#37](https://github.com/ChmaraX/herdr-chat/issues/37)) ([7b6cce2](https://github.com/ChmaraX/herdr-chat/commit/7b6cce26537f15bbdf68ab5041a349e98f524645))
+
 ## [0.5.0](https://github.com/ChmaraX/herdr-chat/compare/v0.4.0...v0.5.0) (2026-11-17)
 
 

@@ -1,7 +1,7 @@
 // The WebSocket framing of a remote Codex (`ssh <host> codex app-server proxy` to the machine's daemon).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { WsFramer } from "../../host/providers/codex/rpc.ts";
+import { WsFramer } from "../../host/providers/jsonrpc.ts";
 
 const OK = Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
 

@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
-import { toolIcon, toolTitle } from "./cards.js";
+import { commandLine, toolIcon, toolTitle } from "./cards.js";
 import { diffView } from "./rich.js";
 import { QuestionsForm } from "./questions.js";
 
@@ -32,9 +32,11 @@ export class DialogCard {
     this.form = null;
     this.id = dialog?.id ?? null;
     this.sel = 0;
-    if (dialog?.method === "permission" && dialog.choices?.some((x) => x.kind === "deny")) {
-      this.field = InputState.new({ placeholder: "Why not? (optional, sent with Deny)" });
-    }
+    this.commandShown = null;
+    // A permission's reason goes with its first deny (Esc and Enter in the field
+    // pick it): the field asks that choice's question and names it.
+    const deny = dialog?.method === "permission" ? dialog.choices?.find((x) => x.kind === "deny") : null;
+    if (deny) this.field = InputState.new({ placeholder: `${deny.reasonPrompt || "Why not?"} (optional, sent with ${deny.label})` });
     if (dialog?.method === "questions") {
       this.form = new QuestionsForm(dialog.questions ?? [], { onChange: this.onChange, focusComposer: this.focusComposer });
     }
@@ -103,15 +105,23 @@ export class DialogCard {
         .child(h_flex().gap(8).child(btn("dlg-submit", "Submit", true, (_e, cx) => answer("submit", null, cx))));
     }
     const left = d.timeoutAt ? Math.max(0, Math.round((d.timeoutAt - Date.now()) / 1000)) : null;
+    // A title can be a whole prompt (Pi's ctx.ui.select(title, …) often carries a
+    // multi-line command): its first line heads the card, the rest scrolls, as
+    // a long message does, so the card never outgrows the window and hides its
+    // own options.
+    const [head, ...rest] = String(d.title ?? "").split("\n");
+    const more = rest.join("\n").trim();
     return v_flex().gap(8).p(12).rounded(10).border_1().border_color(t.blocked).bg(t.popover)
       .child(h_flex().gap(8).items_center()
         .child(icon("alert", 13).text_color(t.blocked))
-        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(d.title))
+        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).truncate().child(head))
         .when(pending > 1, (e) => e.child(div().text_size(11).text_color(t.dim).child(`${pending - 1} more waiting`)))
         .when(left != null, (e) => e.child(div().text_size(11).text_color(t.dim).child(`answers itself in ${left}s`)))
         .child(div().id("dlg-cancel").cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => answer("cancel", null, cx)).child("Esc")))
-      .when(Boolean(d.message), (e) => e.child(div().text_size(12.5).text_color(t.muted).child(d.message)))
+      .when(Boolean(more), (e) => e.child(div().id(`dlg-more-${d.id}`).max_h(240).overflow_y_scroll().px(10).py(6).rounded(8).bg(t.background)
+        .font_family(c.mono).text_size(11.5).text_color(t.muted).child(more)))
+      .when(Boolean(d.message), (e) => e.child(div().id(`dlg-message-${d.id}`).max_h(160).overflow_y_scroll().text_size(12.5).text_color(t.muted).child(d.message)))
       .child(body);
   }
 
@@ -134,11 +144,21 @@ export class DialogCard {
     const tl = d.tool;
     const choices = d.choices ?? [];
     const hasDeny = choices.some((x) => x.kind === "deny");
-    const head = tl ? h_flex().h(34).px(10).gap(8).items_center().rounded(10).border_1().border_color(t.border).bg(t.surface)
+    const permId = `perm-${d.id}`;
+    const hasCmd = tl?.detail?.type === "bash" && Boolean(tl.detail.command);
+    // The header shows the command's first line only: a multi-line one opens by default, so no line
+    // is approved unseen (the toggle then closes it); a one-line one opens on a click.
+    const open = hasCmd && /\n/.test(tl.detail.command) !== c.expanded.has(permId);
+    const head = tl ? h_flex().id(`dlg-head-${d.id}`).h(34).px(10).gap(8).items_center().rounded(10).border_1().border_color(t.border).bg(t.surface)
+      .when(hasCmd, (e) => e.cursor_pointer().hover((x) => x.bg(t.hover)).on_click((_e, cx) => c.toggle(permId, cx)))
       .child(icon(toolIcon(tl.detail), 13).text_color(t.dim))
-      .child(toolTitle({ ...tl, id: `perm-${d.id}` }, tl.detail ?? { type: "generic", tool: tl.name }, c)) : null;
+      .child(toolTitle({ ...tl, id: permId }, tl.detail ?? { type: "generic", tool: tl.name }, c)) : null;
     // An edit to approve: its change, as an edit card shows it.
-    const diff = tl?.detail?.diffLines?.length ? div().id(`dlg-diff-${d.id}`).max_h(240).overflow_y_scroll().child(diffView(`perm-${d.id}`, tl.detail.diffLines, c)) : null;
+    const diff = tl?.detail?.diffLines?.length ? div().id(`dlg-diff-${d.id}`).max_h(240).overflow_y_scroll().child(diffView(permId, tl.detail.diffLines, c)) : null;
+    // A bash command: the header truncates it; click it to read it whole (wrapped, scrolling when long).
+    const cmd = open ? div().id(`dlg-cmd-${d.id}`).max_h(200).overflow_y_scroll().px(10).py(6).rounded(8).bg(t.background)
+      .child(commandLine(tl.detail.command, c)) : null;
+    this.commandShown = Boolean(cmd); // (the debug dump)
     const args = tl && !tl.detail && tl.args && tl.args !== "{}" ? div().px(10).py(6).rounded(8).bg(t.background).font_family(c.mono).text_size(11.5)
       .text_color(t.dim).max_h(120).overflow_hidden().child(tl.args) : null;
     const button = (ch, i) => {
@@ -160,6 +180,7 @@ export class DialogCard {
     }
     return this.frame(d, pending, t, answer, "shield", hasDeny ? "deny" : "cancel")
       .children(head ? [head] : [])
+      .children(cmd ? [cmd] : [])
       .children(diff ? [diff] : [])
       // A plan to approve (Claude's ExitPlanMode) is markdown: render it as such, scrolling when long.
       .when(Boolean(d.message), (e) => e.child(/\n|^#|\*\*/.test(d.message)

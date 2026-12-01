@@ -1,6 +1,6 @@
 {
   "name": "herdr-chat",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Native GUI chat for Pi, Claude Code and Codex in the Herdr desktop app",

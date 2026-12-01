@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# box: the herdr-chat test box. The real Herdr app (Linux release) + herdr-core
+# + the chat's host on Node, on a private virtual display in a Docker
+# container: no network, no credentials, the worktree read-only. It never
+# touches the person's screen, focus, keyboard or pointer, and it is where
+# code from someone else's PR runs. See tests/box/README.md.
+#
+# The box writes only inside itself. Proof comes out by `docker cp` into a run
+# dir the host has just made (links copied as links, never followed), and no
+# name from the box is ever run as shell here.
+set -euo pipefail
+
+BOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE="${BOX_IMAGE:-herdr-chat-box}"
+PROOF_ROOT="${BOX_PROOF_DIR:-$HOME/.cache/herdr-chat-box}"
+LABEL=herdr-chat.box=1
+CPUS="${BOX_CPUS:-4}"
+MEMORY="${BOX_MEMORY:-4g}"
+
+die() { printf 'box: error: %s\n' "$*" >&2; exit 1; }
+info() { printf 'box: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+box: the herdr-chat test box (Docker). The real Herdr app + herdr-core +
+the chat's host, on a private display, offline, the worktree read-only.
+
+The box
+  box build [--app VER] [--core VER] [--no-cache]
+                                    build the image (the Dockerfile's pinned versions); with
+                                    --app/--core, another one, tagged herdr-chat-box:app<A>-core<C>
+  box up <item> <worktree> [--image TAG]
+                                    start box <item> with <worktree> (read-only), copy it in
+  box sync <item>                   copy the worktree in again (after a change)
+  box doctor <item>                 is it fit to test on: JSON, exit 1 on problems
+  box exec <item> -- <cmd...>       a command in the box, in the snapshot (~/src)
+  box logs <item>                   the box's log and the newest run's app log
+  box ls | box versions [item]      the boxes | the versions in the image (a box's own)
+  box down <item> | --all           remove the box (proof stays)
+
+Tests and replays (each starts its own fresh app; one at a time a box, and not while the live app is up)
+  box run <item> [--run NAME] [--replace] [--allow-dirty] [--script PATH | --script-file FILE] [args...]
+                                    tests/e2e/run.sh flows (args; none: all), or --script PATH
+                                    (in the repo, e.g. a replay) with the run dir first, or
+                                    --script-file FILE (a file on this machine, copied in; kept
+                                    in the run dir as script.sh), so the worktree stays clean
+  box test <item> [args...]         npm test in the box (a failure: "✖ <name> (<duration>)")
+  box typecheck <item>              npm run typecheck in the box
+  box scene <item> <scene.sh> --run NAME [--replace] [--allow-dirty] [--seconds N]
+                                    the one check and proof: a fresh app, the scene's setup, play
+                                    (filmed), then check; prints "scene: <dir> (exit N)", exit =
+                                    the check's (2: the run broke first); <dir>/box/run.log has
+                                    its FAIL line, clip.mp4 the film
+
+Film it (in the live app, below)
+  box record <item> <scene.sh> [--run NAME] [--replace] [--allow-dirty] [--seconds N]
+                                    a scene (setup / play / crop, as Herdr's notes-clips) at
+                                    12 fps, the cursor drawn in: clip.mp4, clip.webp, frames/
+
+EOF
+  if running_any; then
+    docker exec "$(docker ps -q --filter "label=$LABEL" | head -1)" /opt/box/app.sh help
+  else
+    echo "The live app and Herdr's sandbox verbs (box app up, click, type, key, shot, wait…):"
+    echo "  their help prints here once a box is up."
+  fi
+  cat <<'EOF'
+
+<item>: a short id like pr-33 or issue-28 ([a-z0-9][a-z0-9._-]*). <NAME>: one or two
+such names, a/b. Proof: $BOX_PROOF_DIR (default ~/.cache/herdr-chat-box)/<item>/<NAME>/.
+A run dir has .worktree-rev (the commit, "(dirty)" when the worktree had changes, with
+dirty.diff), versions.txt, and box/ (what the run wrote). --run before|after refuses a
+dirty worktree (--allow-dirty keeps the diff) and an existing run dir (--replace).
+
+Dependencies: the box has no network, so node_modules comes from the worktree.
+For code you didn't write, install them without running its scripts:
+  npm ci --ignore-scripts   (in the worktree, on the host)
+EOF
+}
+
+need_docker() {
+  command -v docker >/dev/null || die "docker not found"
+  docker info >/dev/null 2>&1 || die "the Docker daemon isn't reachable (start Docker Desktop)"
+}
+NAME_RE='^[a-z0-9][a-z0-9._-]*$'
+check_item() { [[ "${1:-}" =~ $NAME_RE && "$1" != *..* ]] || die "bad item '${1:-}' (use e.g. pr-33)"; }
+check_run() { # one or two plain names, a or a/b: never .., never an absolute path
+  local a b
+  IFS=/ read -r a b <<<"$1"
+  [[ "$a" =~ $NAME_RE && "$a" != *..* ]] && { [ -z "$b" ] || [[ "$b" =~ $NAME_RE && "$b" != *..* && "$1" != */*/* ]]; } ||
+    die "bad run name '$1' (one or two names: before, each/basic)"
+}
+cname() { echo "herdr-chat-box-$1"; }
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null)" = true ]; }
+running_any() { [ -n "$(docker ps -q --filter "label=$LABEL" 2>/dev/null)" ]; }
+need_box() { running "$1" || die "box $1 isn't up (box up $1 <worktree>)"; }
+worktree_of() { docker inspect -f '{{range .Mounts}}{{if eq .Destination "/work"}}{{.Source}}{{end}}{{end}}' "$(cname "$1")"; }
+rev_of() { # the worktree's commit, "(dirty)" when it has changes
+  local w=$1 r
+  r=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || echo unknown)
+  [ -z "$(git -C "$w" status --porcelain 2>/dev/null)" ] || r="$r (dirty)"
+  echo "$r"
+}
+# A command in the box, in the snapshot, with the box's display.
+bexec() { local item=$1; shift; docker exec -i -w /home/box "$(cname "$item")" bash -c '. /tmp/display.env; cd ~/src 2>/dev/null; exec "$@"' bexec "$@"; }
+# The live app's verbs (image/app.sh owns them and their help).
+appv() { local item=$1; shift; check_item "$item"; need_box "$item"; bexec "$item" /opt/box/app.sh "$@"; }
+
+# The worktree into the box: its history and tags as a git bundle (docker cp: the box has no .git
+# of the worktree and no network), then the file list sync.sh copies from /work: what git tracks
+# or would track (not ignored), and node_modules. The same files `git status` reports, so the
+# run's stamp (.worktree-rev, "(dirty)") says what the box has.
+send_worktree() { # send_worktree <item> <worktree> <rev>; sync.sh under the box's lock
+  local item=$1 wt=$2 rev=$3 b
+  b=$(mktemp -d)
+  git -C "$wt" bundle create "$b/worktree.bundle" HEAD --tags >/dev/null 2>&1 || : >"$b/worktree.bundle"
+  docker cp -q "$b/worktree.bundle" "$(cname "$item"):/tmp/worktree.bundle"
+  rm -rf "$b"
+  files_of "$wt" | bexec "$item" /opt/box/exclusive.sh src sync /opt/box/sync.sh "$rev"
+}
+files_of() { # NUL-separated paths relative to the worktree
+  git -C "$1" ls-files -z --cached --others --exclude-standard
+  [ ! -d "$1/node_modules" ] || printf 'node_modules\0'
+}
+
+# The default image is $IMAGE (the Dockerfile's pinned versions). --app/--core build another,
+# tagged $IMAGE:app<A>-core<C>, which `box up --image <tag>` uses: the default stays as it was.
+cmd_build() {
+  need_docker
+  local args=() app= core= tag=$IMAGE
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --app|--core) [ $# -ge 2 ] || die "$1 needs a version"; [ "$1" = --app ] && app=$2 || core=$2
+        args+=(--build-arg "$([ "$1" = --app ] && echo HERDR_APP || echo HERDR_CORE)=$2"); shift ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  if [ -n "$app$core" ]; then
+    local d_app d_core
+    d_app=$(sed -n 's/^ARG HERDR_APP=//p' "$BOX_DIR/Dockerfile"); d_core=$(sed -n 's/^ARG HERDR_CORE=//p' "$BOX_DIR/Dockerfile")
+    tag="$IMAGE:app${app:-$d_app}-core${core:-$d_core}"
+  fi
+  docker build ${args[@]+"${args[@]}"} -t "$tag" "$BOX_DIR" && echo "image: $tag"
+}
+
+cmd_up() {
+  local item=${1:-} wt=${2:-} image=$IMAGE
+  check_item "$item"; [ -n "$wt" ] && [[ "$wt" != --* ]] || die "usage: box up <item> <worktree> [--image TAG]"
+  shift 2
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --image) [ $# -ge 2 ] || die "--image needs a tag"; image=$2; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  [ -d "$wt" ] || die "no worktree $wt"
+  wt=$(cd "$wt" && pwd)
+  [ -f "$wt/package.json" ] || die "$wt isn't a herdr-chat checkout"
+  need_docker
+  docker image inspect "$image" >/dev/null 2>&1 || { [ "$image" = "$IMAGE" ] || die "no image $image (box build --app/--core)"; info "no image yet: building it"; cmd_build; }
+  if docker inspect "$(cname "$item")" >/dev/null 2>&1; then die "box $item already exists (box down $item first)"; fi
+  [ -d "$wt/node_modules" ] || info "note: $wt has no node_modules; run \`npm ci --ignore-scripts\` there (the box has no network)"
+  mkdir -p "$PROOF_ROOT/$item"
+  # No capabilities, no privilege gain, a cap on processes: what runs in it is untrusted.
+  docker run -d --name "$(cname "$item")" --label "$LABEL" --network none --cpus "$CPUS" --memory "$MEMORY" \
+    --init --pids-limit 2048 --cap-drop ALL --security-opt no-new-privileges \
+    --shm-size 512m -v "$wt:/work:ro" "$image" >/dev/null
+  # From here a failure removes the half-made box, so `box up` can simply run again.
+  trap 'docker rm -f "$(cname "$item")" >/dev/null 2>&1' EXIT
+  for _ in $(seq 50); do docker logs "$(cname "$item")" 2>&1 | grep -q '^ready' && break; sleep 0.2; done
+  docker logs "$(cname "$item")" 2>&1 | grep -q '^ready' || { docker logs "$(cname "$item")" >&2; die "box $item didn't start"; }
+  local rev; rev=$(rev_of "$wt")
+  send_worktree "$item" "$wt" "$rev" >&2
+  trap - EXIT
+  echo "ready: box $item ($wt at $rev); proof in $PROOF_ROOT/$item"
+}
+
+cmd_sync() {
+  local item=${1:-}; check_item "$item"; need_box "$item"
+  local wt; wt=$(worktree_of "$item"); send_worktree "$item" "$wt" "$(rev_of "$wt")"
+}
+
+# A run dir for <item>/<run>, made by the host: before/after need a clean worktree (or
+# --allow-dirty) and a new dir (or --replace). Nothing from the box is in it yet, and every
+# component is a real dir (refused when a link, from an older version of this script or anyone).
+# Prints the dir.
+new_run_dir() { # new_run_dir <item> <run> <rev> <replace> <dirty> <worktree>
+  local item=$1 run=$2 rev=$3 replace=$4 dirty=$5 wt=$6 dir p
+  dir="$PROOF_ROOT/$item/$run"
+  if [ "$run" = before ] || [ "$run" = after ]; then
+    [[ "$rev" != *dirty* ]] || [ -n "$dirty" ] || die "the worktree has changes; a $run run needs a clean one (commit, or --allow-dirty)"
+    [ ! -e "$dir" ] || [ -n "$replace" ] || die "$dir exists (--replace to run it again)"
+  fi
+  for p in "$PROOF_ROOT" "$PROOF_ROOT/$item" "$(dirname "$dir")" "$dir"; do
+    [ ! -L "$p" ] || die "$p is a link: refusing to write through it"
+  done
+  mkdir -p "$(dirname "$dir")"
+  rm -rf "$dir"; mkdir "$dir"
+  echo "$rev" >"$dir/.worktree-rev"
+  [[ "$rev" != *dirty* ]] || { git -C "$wt" diff HEAD >"$dir/dirty.diff"; git -C "$wt" status --porcelain >"$dir/dirty.status"; }
+  cmd_versions "$item" >"$dir/versions.txt"
+  echo "$dir"
+}
+# What a run wrote in the box (<out>) into <dir>/box: docker cp copies links as links and
+# never follows them, so a link the box made can't reach a host path.
+pull_out() { docker cp -q "$(cname "$1"):$2" "$3/box" 2>/dev/null || info "the run wrote nothing to pull"; }
+# Stop what this command started in the box when it is interrupted: docker exec doesn't pass
+# signals on, so the holder of <lock> (exclusive.sh: the run's own pid) gets a TERM, its own trap
+# cleans up (run.sh: the app, the core, the hosts), and this waits for it.
+stop_on_interrupt() { # stop_on_interrupt <item> <lock>
+  STOP_BOX=$(cname "$1") STOP_LOCK=$2
+  trap 'docker exec "$STOP_BOX" sh -c '"'"'p=$(/opt/box/exclusive.sh --pid "$1"); [ -z "$p" ] || { kill -TERM "$p"; for _ in $(seq 75); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done; }'"'"' _ "$STOP_LOCK" >/dev/null 2>&1; exit 130' INT TERM
+}
+
+cmd_run() {
+  local item=${1:-}; check_item "$item"; shift
+  local run=e2e replace= dirty= script=tests/e2e/run.sh file=
+  local args=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --run) [ $# -ge 2 ] || die "--run needs a name"; run=$2; shift ;;
+      --replace) replace=1 ;;
+      --allow-dirty) dirty=1 ;;
+      --script) [ $# -ge 2 ] || die "--script needs a path"; script=$2; shift ;;
+      --script-file) [ $# -ge 2 ] || die "--script-file needs a file"; file=$2; shift ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  # Every argument before anything changes.
+  check_run "$run"
+  [[ "$script" != /* && "/$script/" != */../* ]] || die "--script is a path in the repo (e.g. tests/repro/run.sh)"
+  [ -z "$file" ] || [ -f "$file" ] || die "no file $file"
+  need_box "$item"
+  bexec "$item" sh -c '/opt/box/exclusive.sh --free display && /opt/box/exclusive.sh --free src' || exit 75
+  local wt rev dir rc=0
+  wt=$(worktree_of "$item"); rev=$(rev_of "$wt")
+  dir=$(new_run_dir "$item" "$run" "$rev" "$replace" "$dirty" "$wt")
+  if [ -n "$file" ]; then # a host file: kept with the proof, run from outside the snapshot
+    cp "$file" "$dir/script.sh"; chmod 0755 "$dir/script.sh"
+    docker cp -q "$dir/script.sh" "$(cname "$item"):/tmp/run-script.sh"; script=/tmp/run-script.sh
+  fi
+  local b; b=$(mktemp -d)
+  git -C "$wt" bundle create "$b/worktree.bundle" HEAD --tags >/dev/null 2>&1 || : >"$b/worktree.bundle"
+  docker cp -q "$b/worktree.bundle" "$(cname "$item"):/tmp/worktree.bundle"; rm -rf "$b"
+  stop_on_interrupt "$item" display
+  files_of "$wt" | bexec "$item" /opt/box/exclusive.sh display "run $run" /opt/box/exclusive.sh src "run $run" \
+    /opt/box/runbox.sh "$rev" /home/box/out "$script" ${args[@]+"${args[@]}"} || rc=$?
+  trap - INT TERM
+  pull_out "$item" /home/box/out "$dir"
+  echo "run: $dir (exit $rc)"
+  return $rc
+}
+
+# A scene into the box, as /tmp/run-scene/scene.sh: written by the box's user, so it's readable
+# whatever its mode on this machine (docker cp would keep a 0600 file's owner and mode).
+scene_in() { bexec "$1" sh -c 'rm -rf /tmp/run-scene && mkdir /tmp/run-scene && cat >/tmp/run-scene/scene.sh' <"$2" || die "couldn't copy the scene in"; }
+
+cmd_record() {
+  local item=${1:-} scene=${2:-}; check_item "$item"; [ -n "$scene" ] || die "usage: box record <item> <scene.sh> [--run NAME]"
+  shift 2
+  local run=clip replace= dirty= secs=30
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --run) [ $# -ge 2 ] || die "--run needs a name"; run=$2; shift ;;
+      --replace) replace=1 ;; --allow-dirty) dirty=1 ;;
+      --seconds) [ $# -ge 2 ] || die "--seconds needs a number"; secs=$2; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  check_run "$run"; [ -f "$scene" ] || die "no scene $scene"
+  need_box "$item"
+  local wt dir rc=0
+  wt=$(worktree_of "$item")
+  dir=$(new_run_dir "$item" "$run" "$(rev_of "$wt")" "$replace" "$dirty" "$wt")
+  cp "$scene" "$dir/scene.sh"
+  scene_in "$item" "$scene"
+  appv "$item" record /tmp/run-scene/scene.sh /home/box/out "$secs" || rc=$?
+  pull_out "$item" /home/box/out "$dir"
+  echo "record: $dir (exit $rc)"
+  return $rc
+}
+
+# The one check and the one proof: a fresh live app from a fresh snapshot, the scene filmed
+# (record.py: setup, then play), then its `check` against what the app shows now. The exit is
+# the check's; 2 when the run broke before it (setup failed, nothing filmed). <dir>/box/ holds
+# run.log (the recorder's and the check's output: a FAIL line when the check failed), clip.mp4,
+# frames/ and app.log.
+cmd_scene() {
+  local item=${1:-} scene=${2:-}; check_item "$item"; [ -n "$scene" ] || die "usage: box scene <item> <scene.sh> --run NAME [--replace]"
+  shift 2
+  local run=scene replace= dirty= secs=30
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --run) [ $# -ge 2 ] || die "--run needs a name"; run=$2; shift ;;
+      --replace) replace=1 ;; --allow-dirty) dirty=1 ;;
+      --seconds) [ $# -ge 2 ] || die "--seconds needs a number"; secs=$2; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  check_run "$run"; [ -f "$scene" ] || die "no scene $scene"; [[ "$secs" =~ ^[0-9]+$ ]] || die "--seconds is a number"
+  need_box "$item"
+  bexec "$item" sh -c '/opt/box/exclusive.sh --free display && /opt/box/exclusive.sh --free src' || exit 75
+  local wt dir rc=0
+  wt=$(worktree_of "$item")
+  dir=$(new_run_dir "$item" "$run" "$(rev_of "$wt")" "$replace" "$dirty" "$wt")
+  cmd_sync "$item" >/dev/null
+  cp "$scene" "$dir/scene.sh"
+  scene_in "$item" "$scene"
+  appv "$item" up >/dev/null || { rc=$?; [ $rc = 75 ] && exit 75; die "the app didn't start (box logs $item)"; }
+  trap 'appv "$item" down >/dev/null 2>&1; exit 130' INT TERM
+  bexec "$item" bash -c '
+    out=/home/box/out
+    /opt/box/app.sh record /tmp/run-scene/scene.sh "$out" "$1" >/tmp/scene-record.log 2>&1 || echo "note: the recorder exited non-zero (above)" >>/tmp/scene-record.log
+    mv /tmp/scene-record.log "$out/run.log"
+    cp /home/box/live/dev.log "$out/app.log" 2>/dev/null
+    if [ ! -f "$out/clip.mp4" ]; then echo "scene: the run broke before its check (nothing filmed)" >>"$out/run.log"; exit 2; fi
+    echo "--- check" >>"$out/run.log"
+    bash /tmp/run-scene/scene.sh check >>"$out/run.log" 2>&1' _ "$secs" || rc=$?
+  appv "$item" down >/dev/null 2>&1 || true
+  trap - INT TERM
+  pull_out "$item" /home/box/out "$dir"
+  [ ! -f "$dir/box/run.log" ] || [ -L "$dir/box/run.log" ] || tail -n 15 -- "$dir/box/run.log" >&2
+  echo "scene: $dir (exit $rc)"
+  return $rc
+}
+
+cmd_test() {
+  local item=${1:-}; check_item "$item"; shift; need_box "$item"
+  cmd_sync "$item" >/dev/null
+  stop_on_interrupt "$item" src
+  # (node's spec reporter prints each failure as "✖ <name> (<duration>)", the box's format)
+  bexec "$item" /opt/box/exclusive.sh src test npm test --silent -- "$@"
+}
+cmd_typecheck() {
+  local item=${1:-}; check_item "$item"; need_box "$item"
+  cmd_sync "$item" >/dev/null
+  bexec "$item" /opt/box/exclusive.sh src typecheck npm run -s typecheck
+}
+cmd_exec() {
+  local item=${1:-}; check_item "$item"; shift; need_box "$item"
+  [ "${1:-}" = -- ] && shift
+  bexec "$item" "$@"
+}
+cmd_shot() {
+  local item=${1:-} file=${2:-}; check_item "$item"; need_box "$item"; [ -n "$file" ] || die "usage: box shot <item> <file.png>"
+  appv "$item" shot /tmp/shot.png >/dev/null && docker cp -q "$(cname "$item"):/tmp/shot.png" "$file" && echo "$file"
+}
+
+cmd_doctor() {
+  local item=${1:-}; check_item "$item"
+  python3 "$BOX_DIR/doctor.py" "$item" "$(cname "$item")" "$PROOF_ROOT"
+}
+
+cmd_logs() {
+  local item=${1:-}; check_item "$item"
+  docker logs "$(cname "$item")" 2>&1 | tail -20
+  # (a regular file only: what the box wrote may be a link to anywhere on this host)
+  local f; f=$(ls -td "$PROOF_ROOT/$item"/*/ "$PROOF_ROOT/$item"/*/*/ 2>/dev/null | while read -r d; do [ -f "$d/box/app.log" ] && [ ! -L "$d/box/app.log" ] && { echo "$d/box/app.log"; break; }; done)
+  [ -z "$f" ] || { echo "--- $f"; tail -40 -- "$f"; }
+}
+cmd_ls() { docker ps -a --filter "label=$LABEL" --format '{{.Names}}\t{{.Status}}' | sed 's/^herdr-chat-box-//'; }
+cmd_down() {
+  if [ "${1:-}" = --all ]; then docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null; echo "all boxes removed"; return; fi
+  local item=${1:-}; check_item "$item"; docker rm -f "$(cname "$item")" >/dev/null 2>&1 && echo "box $item removed" || echo "no box $item"
+}
+cmd_versions() { # [item]: that box's image, else the default image
+  local image=$IMAGE
+  if [ -n "${1:-}" ]; then image=$(docker inspect -f '{{.Config.Image}}' "$(cname "$1")" 2>/dev/null) || die "no box $1"; fi
+  docker run --rm --network none --entrypoint sh "$image" -c 'echo "image: '"$image"'"; herdr-app --version; hc --version; echo "node $(node --version)"; . /etc/os-release; echo "$PRETTY_NAME $(uname -m)"; Xvfb -version 2>&1 | grep -i "x.org x server" ; dpkg-query -W -f "mesa \${Version}\n" mesa-vulkan-drivers'
+}
+
+case "${1:-}" in
+  build) shift; cmd_build "$@" ;;
+  up) shift; cmd_up "$@" ;;
+  sync) shift; cmd_sync "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  test) shift; cmd_test "$@" ;;
+  typecheck) shift; cmd_typecheck "$@" ;;
+  scene) shift; cmd_scene "$@" ;;
+  exec) shift; cmd_exec "$@" ;;
+  shot) shift; cmd_shot "$@" ;;
+  record) shift; cmd_record "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  logs) shift; cmd_logs "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  versions) shift; cmd_versions "$@" ;;
+  app) # box app up|down|restart|env <item>
+    shift; v=${1:-}; item=${2:-}; [ $# -ge 2 ] || die "usage: box app up|down|restart|env <item>"; shift 2
+    case $v in up|down|restart|env) ;; *) die "box app up|down|restart|env <item>" ;; esac
+    if [ "$v" = up ]; then appv "$item" up "$@"; else appv "$item" "$v" "$@"; fi ;;
+  sync-mods) shift; item=${1:-}; shift || true; appv "$item" sync "$@" ;;
+  ls) shift; if [ -z "${1:-}" ]; then cmd_ls; else item=$1; shift; appv "$item" ls "$@"; fi ;; # box ls: the boxes
+  ""|-h|--help|help) usage ;;
+  *) v=$1; shift; item=${1:-}; [ -n "$item" ] || die "box $v needs an item (box --help)"; shift; appv "$item" "$v" "$@" ;; # app.sh owns the rest
+esac

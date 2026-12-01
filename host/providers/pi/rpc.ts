@@ -1,8 +1,8 @@
 // The Pi child process: spawn in its own process group, LF framing with a size
 // cap, request correlation, stderr tail, checked teardown.
-import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { LineFramer } from "../../framing.ts";
+import { LineFramer, MAX_RECORD_BYTES, MAX_REPLY_BYTES } from "../../framing.ts";
+import { groupAlive, killGroup, spawnResolved } from "../../process.ts";
 import type { Oversized } from "../../framing.ts";
 import { AgentError } from "../types.ts";
 
@@ -44,15 +44,16 @@ export class PiProcess {
   onBadLine: (line: string) => void = () => {};
 
   constructor(opts: SpawnOptions) {
-    this.child = spawn(opts.command, opts.args, {
-      cwd: opts.cwd,
-      env: opts.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-    });
+    this.child = spawnResolved(opts.command, opts.args, { cwd: opts.cwd, env: opts.env, stdio: ["pipe", "pipe", "pipe"], ownGroup: true });
     this.pid = this.child.pid;
-    const framer = new LineFramer();
-    framer.onLine = (line) => this.route(line);
+    // Replies frame up to MAX_REPLY_BYTES (get_messages carries a whole session); events keep
+    // the record cap, as a larger one couldn't be shown anyway.
+    const framer = new LineFramer(MAX_REPLY_BYTES);
+    framer.onLine = (line) => {
+      const size = line.length > MAX_RECORD_BYTES / 4 ? Buffer.byteLength(line) : 0;
+      if (size > MAX_RECORD_BYTES && !line.startsWith('{"id":"h')) this.oversized({ size, head: line.slice(0, 4096) });
+      else this.route(line);
+    };
     framer.onOversized = (o) => this.oversized(o);
     this.child.stdout!.on("data", (d: Buffer) => framer.push(d));
     let stdoutEnded = false;
@@ -170,20 +171,11 @@ export class PiProcess {
   }
 
   private groupAlive(): boolean {
-    if (this.pid === undefined) return false;
-    try {
-      process.kill(process.platform === "win32" ? this.pid : -this.pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.pid !== undefined && groupAlive(this.pid);
   }
 
   private signal(sig: NodeJS.Signals): void {
-    if (this.pid === undefined) return;
-    try {
-      process.kill(process.platform === "win32" ? this.pid : -this.pid, sig);
-    } catch {}
+    if (this.pid !== undefined) killGroup(this.pid, sig);
   }
 
   /**

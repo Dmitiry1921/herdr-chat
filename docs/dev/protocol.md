@@ -56,11 +56,46 @@ The host writes `<stateDir>/chats/<chat>.json` with mode 0600:
 - `stateDir` is passed on the host command line (`--state-dir`). The mod uses
   `appHome() + "/data/herdr-chat"`.
 - **Atomic write:** write a temp file, then rename it over the old one.
-- `terminal` is `$HC_TERMINAL_ID` of the host's terminal.
+- `terminal` is `$HC_TERMINAL_ID` of the host's terminal. It is how the mod
+  knows which terminal is the chat's host (connection.js `registeredHost`,
+  that terminal while it is live and labelled with the chat): the
+  herdr-chat.chat label alone doesn't say, since a starting, refusing or
+  older second host carries it too.
+- Only the chat's host writes it: the one holding the chat's claim (below).
+  The host checks every 2 s that the file still names it (its `token`) and
+  writes its entry back when it doesn't (a host from before the claim wrote
+  it, or it was removed), so the chat's live host can always be reached.
 - On clean exit the host rewrites the file with `pid: null, port: null, wsPort: null` and
   keeps `sessionFile`, so a client can restart the chat on the same session.
+  It does so only while the file still names it (a second host from before
+  the claim may have written it since).
 - A client treats the host as alive only after a successful `hello`/`welcome`.
   A `pid` alone doesn't prove it.
+
+### One host per chat (the claim)
+
+A chat has one host process. Before anything else (the registry, the chat's
+images, the agent), `serve` claims the chat (`host/claim.ts`):
+
+- `<stateDir>/chats/<chat>.lock/` holds numbered generations `<n>.json`,
+  each `{pid, started, terminal, at}` (`started`: the process's start time as
+  `ps -o lstart` prints it in UTC, to the second; `registry.ts`
+  `processStamp`). The highest is the chat's claim.
+- A host claims by reading the highest, n. If that host still runs (its pid
+  is alive with the same start time, and it hasn't written `<n>.released`),
+  it refuses: `herdr-chat-host: chat <id> already has a host (pid P,
+  terminal T): not starting a second one` on stderr, the same line (`refused:`)
+  in the chat's log, exit code 3. Otherwise it creates n + 1 with an
+  exclusive link of a file it wrote first. Of several racing hosts exactly
+  one creates n + 1; the rest read it, live, and refuse.
+- A host that dies without releasing (SIGKILL, a crash) leaves its
+  generation; the next host takes it over (its log says `took over the claim
+  of a host that died`). A pid reused by another process has another start
+  time, so it doesn't hold the chat.
+- On exit (any way but SIGKILL) the host writes `<n>.released`, last, after
+  the registry. A restart (the old host shuts down, then the mod starts a new
+  one) and `--after-pid` (the new host waits for the TUI's pid after it has
+  claimed the chat) are unaffected.
 
 ## Records: client → host
 
@@ -122,7 +157,7 @@ type ChatState = {
   statuses: { key: string; spans: Span[] }[];             // extension setStatus, key order
   widgets: { key: string; placement: "aboveEditor" | "belowEditor"; lines: Span[][] }[];
   title: string | null;          // extension setTitle (ANSI stripped)
-  editorText: string | null;     // extension set_editor_text; client puts it in the composer, then calls ack_editor_text
+  editorText: string | null;     // text for the composer (extension set_editor_text; unsent text the host returns); client adds it after any typed text (only the part after what it already added: the host piles text up until acknowledged), then calls ack_editor_text
   commands: Command[];           // the slash menu, built-ins first
 };
 
@@ -159,7 +194,8 @@ type Item =
   | { id; kind: "user"; ts; text: string; images: number; imagePaths?: string[];
       imageSizes?: ({ w: number; h: number } | null)[];   // v3.7: pixel size of each of imagePaths
       source: "composer" | "external" | "queued" | "extension"; from?: string;
-      skill?: { name: string; command: string; path?: string; body?: string } }
+      skills?: { name: string; command: string; path?: string; body?: string }[];   // v3.8
+      skill?: { name: string; command: string; path?: string; body?: string } }     // the first of skills, for mods before v3.8
   | { id; kind: "assistant"; ts; text: string; streaming: boolean;
       stopReason?: "stop" | "length" | "toolUse" | "error" | "aborted"; error?: string; autonomous?: true;
       blocks?: Block[];           // v2: `text` split for rendering; absent = one markdown block
@@ -224,13 +260,34 @@ type ToolDetail =
   - The folder goes only when the chat closes, which is when its pane is gone. The host's pane watch removes it before the host exits. Every other end of a host keeps it, because the chat's composer may still hold its files: `shutdown` (a restart, a take-over), a signal (a restart that falls back to a kill), a crash.
   - A chat whose pane closed while its host was down (crashed, killed, between a restart's two hosts) has no host left to see it go. Every open chat's view asks its host to sweep (`sweep_attachments`, with the mod's orphan sweep, every 30 s): a folder whose chat has no pane in the layout and no live host (its registry pid) goes once two sweeps in a row agree. So the attachments on disk are bounded by the open chats' composers and sent messages, plus at most a minute for a closed one.
   - Not bounded within an open chat: every image sent stays, as the original bytes (up to 64 MiB each), until the chat closes. Downscaling the copies is a later change.
-- **Skills:** a message that runs a skill carries `skill`, and `text` is only
-  what the person wrote after it. The mod draws the skill as a pill (a click
-  shows `body`, what the agent got). `command` is what the person types to run
-  it again, without the slash: Pi `skill:<name>`, Claude Code and Codex
-  `<name>`. The host takes it from Pi's expanded `<skill …>` block, Codex's
-  `skill` input item, or a leading `/<command>` that names one of the chat's
-  `skill` commands (`host/skill.ts`). The transcript prints `/<command> text`.
+- **Skills** (`skills`, v3.8; see "v3.8" below):
+  - A message that runs skills carries `skills`, in the order typed, and
+    `text` is only what the person wrote after them. The mod draws each skill
+    as a pill (a click shows `body`, what the agent got).
+  - `command` is what the person types to run it again, without the slash: Pi
+    `skill:<name>`, Claude Code and Codex `<name>`.
+  - As sent and as typed again (Edit and resend, `fork_points`, the session
+    list, the transcript), a message names its skills first: `/a /b text`.
+    The mod's composer puts every skill pill there, wherever it stands; a pill
+    inside the text also leaves its name in the text.
+  - The core splits the skills off once (`host/skill.ts`, by the chat's
+    `skill` commands) and gives the adapter that split (`Prompt.lead`). Each
+    agent gets them its own way, since none runs several from one leading
+    line in the mode the host drives:
+    - **Pi** expands only the first `/skill:` itself; the adapter adds the
+      others' `<skill …>` blocks after it, read from the files Pi lists
+      (`get_commands` → `sourceInfo.path`, asked again for a skill it doesn't
+      know yet), in Pi's format. A skill without a file, or one it can't
+      read, refuses the message (nothing is sent without a skill).
+    - **Claude Code** `-p` loads only the first stacked skill. A message with
+      several asks the model to run each with the Skill tool, every one named
+      as `/name` (which is also the person's permission for a skill with
+      `disable-model-invocation`). One skill stays a plain `/name`.
+    - **Codex** gets `$a $b text` and a `skill` input item for each.
+  - The host reads them back from Pi's run of `<skill …>` blocks, Codex's
+    `skill` input items, Claude Code's request (`host/providers/claude/skills.ts`),
+    or the leading `/<command>`s that name the chat's `skill` commands
+    (`host/skill.ts`). The transcript prints `/a /b text`.
 - **Autonomous runs:** an assistant response whose run the user didn't start
   gets `autonomous: true`, preceded by a notice (`source: "host"`) naming the
   cause when known. Examples: an extension wake, a queued follow-up, a
@@ -255,7 +312,7 @@ type ToolDetail =
 | `fork_points` | | `{points: {id, text}[]}` | the person's messages in this session, newest first, as typed (a skill as its `/command`). Refused when the agent can't fork (`capabilities.fork`) |
 | `fork` | `point` | `{text}` | a new session holding what came before that message (the agent's own fork: Pi `fork`, Claude Code `--fork-session --resume-session-at`, Codex `thread/fork`); the original is unchanged. Then a new snapshot, and `text` (the message, as typed) is the client's to put in its composer |
 | `files` | `query`, `limit?` | `{files: string[]}` | cwd-relative paths, fuzzy-ranked. `git ls-files` (else a bounded walk), cached and refreshed every 30 s |
-| `clipboard_image` | | `{path: string \| null, size?}` | saves the clipboard image as an attachment, `<stateDir>/attachments/<chat>/<ms>-<hex>-paste.png` (macOS: osascript «class PNGf»); null when the clipboard holds none. `size` (v3.7): its pixel size `{w, h}`, or null |
+| `clipboard_image` | | `{path: string \| null, size?}` | saves the clipboard image as an attachment, `<stateDir>/attachments/<chat>/<ms>-<hex>-paste.png` (macOS: osascript «class PNGf»; Linux: `wl-paste` on Wayland, else `xclip` on X11, a PNG only); null when the clipboard holds none. An error when the host can't read the clipboard at all (Linux: no `wl-paste`/`xclip`, or neither `WAYLAND_DISPLAY` nor `DISPLAY`), its message for the person. `size` (v3.7): its pixel size `{w, h}`, or null |
 | `attach_image` | `path` | `{path, size}` | a copy of an image file (a drop) as an attachment, `<ms>-<hex>-<name>` (a name over 200 bytes is shortened, its extension kept). It checks the file as `send` does and fails with the same messages (type, unreadable or over 64 MiB, not a valid PNG/JPEG/GIF/WebP). `size` (v3.7): its pixel size `{w, h}`, or null |
 | `detach_image` | `path` | `{}` | the chip's ✕: removes an attachment, unless a held or queued message lists it. Any path outside the chat's attachments is left alone |
 | `sweep_attachments` | `open: string[]` | `{removed: string[]}` | `open`: the chats with a pane in the app's layout. Removes the attachments of other chats that have no pane and no live host, once two calls in a row agree (see "Attachments") |
@@ -311,6 +368,7 @@ commands, prompt templates and `skill:` commands.
 | assistant/thinking text per item | 256 KiB (head kept, then a truncation marker) |
 | snapshot items | 200 |
 | record size, both directions | 8 MiB; larger records are dropped and logged |
+| an agent's reply to a request (host ← agent: `get_messages`, a thread's pages) | 64 MiB; a larger one fails only that request |
 | code block highlighting | 2000 lines per block, 60k spans per item |
 | `diffLines` | 256 KiB of diff |
 | mermaid source | 32 KiB |
@@ -361,7 +419,8 @@ built-ins with the agent's commands:
 // method "permission": the agent asks before running a tool.
 { id; method: "permission"; title: string; message?: string;
   tool?: { name: string; title: string; detail?: ToolDetail; args?: string };   // what will run, rendered like a tool card header
-  choices: { id: string; label: string; kind: "allow" | "allow_always" | "deny" | "other"; description?: string }[];
+  choices: { id: string; label: string; kind: "allow" | "allow_always" | "deny" | "other"; description?: string;
+             reasonPrompt?: string }[];   // a deny: the question its reason field asks (the client's default: "Why not?")
   timeoutAt?: number }
 // method "questions": the agent asks the user (Claude AskUserQuestion, Codex requestUserInput).
 { id; method: "questions"; title: string;
@@ -437,7 +496,10 @@ phase: … | "conflict";               // new value: another live writer has the
 handoff: { argv: string[]; terminal: string | null; since: number } | null;
   // set by `handoff` (argv = the TUI command, terminal = null until `handoff_started`), cleared on resume
 conflict: { chat: string | null; terminal: string | null; pid: number | null } | null;
-  // chat/terminal/pid of the other chat's host (from its session lock);
+  // chat/terminal/pid of the other chat's host (from its session lock: a live holder is its pid with the
+  // start time the lock records, `stamp`; a lock from before 0.6 has none). chat may be this same chat: a
+  // second host of it from before the claim ("One host per chat"; its pid must still run `serve --chat`
+  // for the chat), which the mod's sweep ends;
   // chat: null = an agent process outside any chat (Claude Code's ~/.claude/sessions registry, Codex "active writer"; pid null when Codex doesn't say)
 queue: { steering: string[]; followUp: string[];
          steeringFrom?: (string | null)[]; followUpFrom?: (string | null)[] };
@@ -470,7 +532,7 @@ queue: { steering: string[]; followUp: string[];
 
 ## Host env (tests, tuning)
 
-`HERDR_CHAT_HC` (hc binary, default `hc`), `HERDR_CHAT_HANDOFF_POLL_MS` (2000), `HERDR_CHAT_HANDOFF_GRACE_MS` (60000).
+`HERDR_CHAT_HC` (hc binary, default `hc`), `HERDR_CHAT_HANDOFF_POLL_MS` (2000), `HERDR_CHAT_HANDOFF_GRACE_MS` (60000), `HERDR_CHAT_PLATFORM` (the OS whose clipboard and image tools the host uses, default Node's `process.platform`: the tests run Linux's on any machine).
 
 ## Notes for the mod
 
@@ -493,6 +555,15 @@ same for every provider, so remove, edit and move work alike.
   in `restored`, after the steers. A run stopped from elsewhere, a failed run,
   an agent exit, `resume`, a conflict: they go to `state.editorText` (the
   composer).
+- **Rejected message:** a `send` the agent rejects fails with the agent's
+  error, and the client puts its draft back. Rejected after `send` answered
+  `pending` (no error left to fail with), a composer message's text goes to
+  `state.editorText` instead (its text only: image chips are not returned),
+  as it does if the agent exits before replying; one from another sender
+  (`source: "external"`, `from`) does not. A queue row moved (`queue_move`)
+  and then rejected goes back the same way. A `send` that times out or loses
+  the link may still have gone through: the client gives the draft back and
+  says so.
 - **Idle:** `mode: "followUp"` just sends. A held command (`/compact`, `/name …`)
   runs when its turn comes; one that answers without a run lets the next go.
 - **Reconnect:** the held follow-ups are in `state.queue`, so a snapshot has them.
@@ -518,6 +589,7 @@ Which steers can be taken back, per provider (`ProviderAdapter.canRemoveQueued` 
 | Pi | `clear_queue`, then the others re-sent as steers, in order | every entry of Pi's queue is the host's (it has their text and images) |
 | Claude Code | `control cancel_async_message {message_uuid}` | until the CLI dequeues it (`cancelled: false` → "Too late") |
 | Codex | no: `turn/steer` has no way back | never; only a follow-up the adapter holds (sent while compacting or between turns) |
+| Antigravity | takes no steers (`capabilities.steer: false`): every message sent mid-run is a held follow-up, `queue_move` to steer is refused | always, as a held follow-up |
 
 Held follow-ups can always be taken back.
 
@@ -538,9 +610,9 @@ finds and treats it ([research/subagent-chat.md](research/subagent-chat.md)).
 
 ### The host as a sub-agent: `herdr-chat-host run`
 
-`bin/herdr-chat-subagent [--provider pi|claude|codex] [--session <f>] [--cwd <d>] [-- <agent args>]`
+`bin/herdr-chat-subagent [--provider pi|claude|codex|agy] [--session <f>] [--cwd <d>] [-- <agent args>]`
 (= `herdr-chat-host run …`) is what a parent agent's `hc run` starts, directly or
-through the hc templates `pi-chat`, `claude-chat`, `codex-chat`. It `serve`s with:
+through the hc templates `pi-chat`, `claude-chat`, `codex-chat`, `agy-chat`. It `serve`s with:
 
 - `--chat c-<8 hex>`: a fresh id each time (`--chat` is refused: a known id resumes that chat's session);
 - `--state-dir ${HERDR_APP_HOME:-~/.config/herdr-app}/data/herdr-chat`, where the mod reads the registry;
@@ -553,7 +625,7 @@ Before it serves, it labels its own terminal (`hc label $HC_TERMINAL_ID …`):
 
 | Label | Value | Read by |
 |---|---|---|
-| `herdr-chat.chat` | the chat id | the mod (`hostTerminal`), chat-agents, chat-menu |
+| `herdr-chat.chat` | the chat id | the mod (`registeredHost` checks it on the registry's terminal; the orphan sweep), chat-agents, chat-menu |
 | `herdr-chat.role` | `subagent` (a chat's own host: `host`) | `sweepOrphans` ends only `role=host` terminals |
 | `herdr-chat.provider` | `pi` / `claude` / `codex` | the dialog's `provider` prop |
 
@@ -598,7 +670,7 @@ under the composer; a click copies it.
 
 - **The host's build.** `welcome.host` is `{pid, version, build, startedAt}`: `version` from package.json, `build` a hash of the host's own code (`host/build.ts`), `startedAt` the process start (ms). The registry records `version` and `build` (it has `startedAt`). `herdr-chat-host build` prints `{version, build}`; the install writes them into `mods/chat/config.json` with `installedAt` (ms), `channel` (`release` when the one-liner installed it, else `clone`) and `update` (the command that updates a release).
 - **An outdated chat.** A host that started before `installedAt` and whose `build` differs (or has none: before 0.3) runs older code. A host started after the install never counts, so in a clone, edited code isn't an update until `./install.sh`. The chat (`mods/chat/update.js`, one `Updater`) restarts it on the same session (`shutdown`, then a new host, as `healHost` does) once the person asks and the chat is quiet: idle (or the agent exited), no dialog, nothing queued, no live sub-agent of its own (their reports go to the host's terminal). Never a sub-agent's chat. One try per install build.
-- **The questions** (`mods/new-chat/update.js`, the layout's floating block): after an install, "Restart N chats?" (Restart sets the shared `herdr-chat.update.restart` to the build: every chat restarts when quiet; Later sets `herdr-chat.update.later`: a bar in each chat, its Restart and `/reload` still work). For a release install, once a day (or `new-chat.update-check`), GitHub's latest release (tags `X.Y.Z` only): "X is available" → Update runs `update --version X` in a core terminal, with a PATH holding the node, hc and agents config.json names (a core terminal lacks the login PATH). The update is done when that terminal ends (shared `herdr-chat.update.running`, then `.result`); on success the restart question follows. Settings: `"updates": {"check": false}` turns the lookup off; `feed` points it elsewhere.
+- **The questions** (`mods/new-chat/update.js`, the layout's floating block; each one a window, never a dialog, so the app stays usable while nobody answers, and one at a time: asking again replaces it in place): after an install, "Update N chats?" (Update sets the shared `herdr-chat.update.restart` to the build: each chat restarts once quiet and on screen, so the one showing restarts now and the others as they are opened (v3.10); Later sets `herdr-chat.update.later`: a bar in each chat, its Restart and `/reload` still work). For a release install, once a day (or `new-chat.update-check`), GitHub's latest release (tags `X.Y.Z` only): "X is available" → Update runs `update --version X` in a core terminal, with a PATH holding the node, hc and agents config.json names (a core terminal lacks the login PATH). The update is done when that terminal ends (shared `herdr-chat.update.running`, then `.result`); on success the restart question follows. Settings: `"updates": {"check": false}` turns the lookup off; `feed` points it elsewhere. The lookup sends `User-Agent: herdr-chat/<version>`: GitHub's API refuses a request without one (403), and the app's `fetch` sends none (before 0.7.1, every lookup failed this way and was taken for being offline). The daily lookup fails quietly; `new-chat.update-check` shows why it failed.
 - **Shutdown** cuts a client that doesn't close its side within 500 ms, so a restart never waits on a client.
 
 ## v3.6: the plan (state, not an item)
@@ -633,3 +705,29 @@ The mod shows the plan as a strip above the composer (`2/5`, a progress bar, the
 - The mod draws each thumbnail at that aspect ratio from the first frame (`cards.js` `images()`), within 320 × 320 points and 60 % of the column, never enlarged. A row with images then has its final height when it first appears, so the rows above it never jump. The size also goes to the viewer when a thumbnail is enlarged.
 - The composer's images carry theirs too: `clipboard_image` and `attach_image` answer `{path, size}`, the size read from the attachment's bytes. A chip keeps its fixed 64 × 48 box (the composer's height doesn't wait on the host's answer), so its size only goes to the viewer when the chip is enlarged. A message sent with chips gets sizes as any user item does, from the images the host saved for it.
 - The mod can't read raster files itself (the manifest grants no `fs.read`). An image without a size (a `null`, or a host older than v3.7) gets a 16:10 box as wide as a thumbnail may be, and the viewer opens it at a 1600 × 1000 guess. SVGs (mermaid blocks) are still sized by the mod, from the file's `viewBox`.
+
+## v3.8: several skills per message
+
+- A user item names its skills as `skills`, in the order typed; before, one as `skill`. `text` is what the person wrote after all of them. The host still sends the first as `skill`, so a mod older than v3.8 shows one pill instead of none; it drops the others, and nothing else changes for it. A mod at v3.8 reads `skills` and falls back to `skill` from an older host (`util.js` `skillsOf`).
+- Not additive for an old mod: a message with several skills shows only its first there. Mod and host ship together (the installer updates both), so this lasts only while an old mod still runs against a newer host, until the app reloads it.
+- `send` takes any number of leading skill commands (`/a /b text`). The core splits them once, by the chat's `skill` commands, and the adapter gets that split with the message (`Prompt.lead`, providers/types.ts): what the timeline shows and what the agent runs are the same skills. A skill named twice runs once.
+- How each agent gets them is under **Skills** in "Item (timeline)". A Pi skill whose file Pi doesn't give or can't be read refuses the message (`send` fails, the item goes): it is never sent without it.
+
+## v3.9: a restart keeps the conversation (additive)
+
+### ChatState
+
+```ts
+historyPending: boolean;   // the agent is starting on a session whose history isn't in the timeline yet
+```
+
+- **The host.** `true` from the moment the host starts (a client can connect before it has the session) until the history is in: the snapshot that carries the history also carries `false`, so a client never sees it end ahead of the history. It ends without a history too: a new chat with no session, a failed `get_messages` (the warning says why), a conflict, an agent that exits or fails to start.
+- **The mod.** A snapshot with `historyPending` while the chat already shows a conversation (a restarted host: an update's restart, `healHost`, `/reload` on an outdated host) keeps the items on screen and takes only the state (`Store.held`). Patches meanwhile change only the state: the new host's item ids are its own. The next snapshot without it replaces the items. A chat that shows nothing yet takes the empty timeline as before.
+- **Large sessions.** Pi's `get_messages` answers the whole session on one line, which for a long one is over the 8 MiB record cap. The host frames Pi's output up to 64 MiB (`MAX_REPLY_BYTES`, framing.ts, as for Codex and Antigravity). An event over 8 MiB is still dropped as before.
+- **Pins.** A chat is in Herdr's agents list as its host's terminal, and a pin ends with its terminal. The mod remembers whether its host was pinned and pins the next host it gets (`keepPin`, main.js), however the old one ended.
+
+## v3.10: an update restarts the chats as they are opened (no wire change)
+
+- **Why.** Restarting every chat at once started every chat's agent at once. With 13 chats, Pi took 7–30 s to be ready (each loads the person's extensions), past the host's 10 s "taking a long time to start" warning, and the machine's load froze the app for seconds. A chat nobody looks at doesn't need the new code until it's opened.
+- **The rule** (`mods/chat/update.js` `due`): asked for every chat (the question's Update), a chat restarts once it is quiet **and** its tab is the one showing. Asked for this chat (its bar's Restart, `/reload`): once quiet, on screen or not. Only chats the person opens start an agent, one at a time.
+- **An old host meanwhile.** It keeps running the version it started with, which the install may have removed (it keeps two): the host is one bundled file, loaded whole at start (highlight.js and beautiful-mermaid included), and reads nothing of its folder after that.

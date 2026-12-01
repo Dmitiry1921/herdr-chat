@@ -2,6 +2,7 @@
 // (<sessionFile>.herdr-chat.lock).
 import { mkdirSync, writeFileSync, renameSync, readFileSync, unlinkSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { commandLine, startStamp } from "./process.ts";
 
 export type RegistryEntry = {
   v: 1;
@@ -48,7 +49,8 @@ export function readRegistry(stateDir: string, chat: string): RegistryEntry | nu
   }
 }
 
-export type LockInfo = { pid: number; chat: string; terminal: string | null; startedAt: number };
+/** `stamp`: the holder's processStamp (absent in locks written before 0.6). */
+export type LockInfo = { pid: number; chat: string; terminal: string | null; startedAt: number; stamp?: string | null };
 
 export function lockPath(sessionFile: string): string {
   return `${sessionFile}.herdr-chat.lock`;
@@ -63,6 +65,37 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Who `pid` is: its start time as `ps -o lstart` prints it (in UTC, so every caller prints the
+ * same; to the second), which a pid reused by another process doesn't share. "gone": no such
+ * process. null: `ps` couldn't say (it didn't run).
+ */
+export function processStamp(pid: number): string | "gone" | null {
+  // This process's never changes: read once (claim.ts reads it at start; setLock again on a session's first turn,
+  // where Windows' PowerShell query would stall the host for most of a second).
+  if (pid === process.pid) return (ownStamp ??= startStamp(pid));
+  return startStamp(pid);
+}
+let ownStamp: string | "gone" | null | undefined;
+
+/**
+ * Whether the process `pid` that recorded `stamp` (its processStamp then) still runs: the pid is
+ * alive and has that start time. No stamp recorded, or `ps` couldn't say: the pid alone decides.
+ */
+export function processRuns(pid: number, stamp: string | null | undefined): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || !pidAlive(pid)) return false;
+  if (!stamp) return true;
+  const now = processStamp(pid);
+  return now === null || now === stamp;
+}
+
+/** Whether `pid` runs `herdr-chat-host serve` for `chat` (its command line); false when `ps` can't say. */
+export function servesChat(pid: number, chat: string): boolean {
+  const args = commandLine(pid) ?? [];
+  const at = args.indexOf("--chat");
+  return args.includes("serve") && at >= 0 && args[at + 1] === chat;
+}
+
 export function readLock(sessionFile: string): LockInfo | null {
   try {
     return JSON.parse(readFileSync(lockPath(sessionFile), "utf8"));
@@ -74,7 +107,7 @@ export function readLock(sessionFile: string): LockInfo | null {
 /** Takes the lock. Returns the other live holder if there is one (the lock is taken anyway). */
 export function takeLock(sessionFile: string, info: LockInfo): LockInfo | null {
   const prev = readLock(sessionFile);
-  const other = prev && prev.pid !== info.pid && pidAlive(prev.pid) ? prev : null;
+  const other = prev && prev.pid !== info.pid && processRuns(prev.pid, prev.stamp) ? prev : null;
   try {
     atomicWrite(lockPath(sessionFile), JSON.stringify(info) + "\n", 0o644);
   } catch {}

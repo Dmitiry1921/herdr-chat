@@ -5,16 +5,24 @@
 //    release, looked up once a day. Update runs the install's own update
 //    command in a herdr-core terminal (it outlives this mod, which the install
 //    reloads). The update is done when that terminal ends: the floating block
-//    watches it and says how it went; on success the dialog closes, then
+//    watches it and says how it went; on success the question closes, then
 //    question 2.
-// 2. "Restart N chats on X?": after an install, chats whose host started
+// 2. "Update N chats?": after an install, chats whose host started
 //    before it and runs other code (its registry's build and start, against
-//    config.json's build and installedAt). Restart sets the shared RESTART_ALL
+//    config.json's build and installedAt). Update sets the shared RESTART_ALL
 //    key; each chat (mods/chat/update.js) restarts its host on the same
-//    session as soon as it is quiet. Later leaves a bar in each of them.
+//    session once it is quiet and on screen: the one showing now, the others
+//    as the person opens them, so agents start one at a time, never all at
+//    once. Later leaves a bar in each of them.
 //
-// The floating block (main.js Commands) checks; the dialog is an overlay of
-// this mod with props {role: "update", …}.
+// The floating block (main.js Commands) checks; the question is an overlay of
+// this mod with props {role: "update", …}: a window, not a dialog. A dialog
+// dims the whole app and a modal one ignores clicks beside it, so a question
+// nobody had seen (an install while the person was away, asked by each reload
+// of the install: four copies once) left + and every menu dead until answered.
+// A window leaves the app usable, and its key keeps one question: asking
+// again replaces it in place. It doesn't take the keyboard: typing elsewhere
+// and Enter would answer it.
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -24,8 +32,8 @@ const REPO = "ChmaraX/herdr-chat";
 const RESTART_ALL = "herdr-chat.update.restart"; // a build every chat restarts on (mods/chat/update.js has the same key)
 const LATER = "herdr-chat.update.later"; // a build the person said Later to: no question, the chats' bars stay
 const CHECKED = "herdr-chat.update.checked"; // ms of the last release lookup (or Later)
-const RUNNING = "herdr-chat.update.running"; // {terminal, version}: an update started from the dialog, until its terminal ends
-const RESULT = "herdr-chat.update.result"; // {version, exit, terminal}: how the last one ended (the dialog shows it)
+const RUNNING = "herdr-chat.update.running"; // {terminal, version}: an update started from the question, until its terminal ends
+const RESULT = "herdr-chat.update.result"; // {version, exit, terminal}: how the last one ended (the question shows it)
 const DAY = 24 * 3600 * 1000;
 const VERSION = /^\d+\.\d+\.\d+$/; // the only release tags offered (it goes on a command line)
 
@@ -56,18 +64,20 @@ export function newer(a, b) {
  */
 const older = (reg, cfg) => Boolean(cfg.build) && reg.build !== cfg.build && !(reg.startedAt > Number(cfg.installedAt ?? 0));
 
-/** Chats on older hosts: live hosts of chats (sub-agents are their parents': not counted). */
+/** Chats on older hosts: live hosts of chats (sub-agents are their parents': not counted), each the one its registry names (as chat/connection.js registeredHost). */
 async function olderChats(cfg) {
   const hosts = terminals().filter((t) => t.state === "live" && t.labels?.["herdr-chat.role"] === "host" && t.labels?.["herdr-chat.chat"]);
   const out = [];
   for (const t of hosts) {
     const reg = await readJson(`${stateDir()}/chats/${t.labels["herdr-chat.chat"]}.json`);
-    if (reg.pid && older(reg, cfg)) out.push(reg.chat ?? t.labels["herdr-chat.chat"]);
+    if (reg.pid && reg.terminal === t.address && older(reg, cfg)) out.push(reg.chat ?? t.labels["herdr-chat.chat"]);
   }
   return out;
 }
 
-const dialog = (p) => openOverlay({ mod: "new-chat", kind: "dialog", modal: true, width: 460, props: { role: "update", ...p } });
+/** The overlay key: one question at a time, whichever step. */
+const QUESTION_KEY = "herdr-chat.update";
+const ask = (p) => openOverlay({ mod: "new-chat", kind: "window", key: QUESTION_KEY, width: 460, height: 188, props: { role: "update", ...p } });
 
 /** Question 2, after an install (or at start): asked once per build; not while an update runs (its end asks). */
 export async function checkHosts() {
@@ -75,15 +85,15 @@ export async function checkHosts() {
   if (!cfg.build || shared(RUNNING) || shared(RESTART_ALL) === cfg.build || shared(LATER) === cfg.build) return null;
   const chats = await olderChats(cfg);
   if (!chats.length) return null;
-  dialog({ step: "restart", version: cfg.version ?? null, build: cfg.build, count: chats.length });
+  ask({ step: "restart", version: cfg.version ?? null, build: cfg.build, count: chats.length });
   return chats;
 }
 
 /**
- * The update the dialog started, once its terminal has ended (the floating block
- * calls this every few seconds while one runs): the outcome for the dialog and a
- * notification (the dialog may be hidden). True when it worked: the caller asks
- * question 2 once the dialog has closed.
+ * The update the question started, once its terminal has ended (the floating block
+ * calls this every few seconds while one runs): the outcome for the question and a
+ * notification (the question may be hidden, or replaced by the next one). True when
+ * it worked: the caller asks question 2 once the question has closed.
  */
 export async function checkRunning() {
   const r = shared(RUNNING);
@@ -104,7 +114,11 @@ export async function checkRunning() {
   return true;
 }
 
-/** Question 1, once a day (`now`: a check the person asked for, whenever): a newer release than the installed one. */
+/**
+ * Question 1, once a day (`now`: a check the person asked for, whenever): a newer release than the
+ * installed one. The daily lookup fails quietly (offline: tomorrow). One the person asked for throws,
+ * and the caller shows why: a lookup that always fails must not pass for "no update".
+ */
 export async function checkRelease({ now = false } = {}) {
   const cfg = await config();
   const s = await prefs();
@@ -113,15 +127,18 @@ export async function checkRelease({ now = false } = {}) {
   setShared(CHECKED, Date.now());
   let rel;
   try {
-    const r = await fetch(s.feed || `https://api.github.com/repos/${REPO}/releases/latest`, { headers: { accept: "application/vnd.github+json" } });
-    if (!r.ok) return null;
+    // GitHub's API refuses a request without a User-Agent (403), and the app's fetch sends none.
+    const r = await fetch(s.feed || `https://api.github.com/repos/${REPO}/releases/latest`,
+      { headers: { accept: "application/vnd.github+json", "user-agent": `herdr-chat/${cfg.version ?? "0"}` } });
+    if (!r.ok) throw new Error(`GitHub answered ${r.status}: ${(await r.text().catch(() => "")).trim().slice(0, 160)}`);
     rel = await r.json();
-  } catch {
+  } catch (e) {
+    if (now) throw new Error(`Couldn't look up the latest release: ${e?.message ?? e}`);
     return null; // offline: tomorrow
   }
   const latest = String(rel.tag_name ?? "").replace(/^v/, "");
   if (!VERSION.test(latest) || !newer(latest, cfg.version)) return null;
-  dialog({ step: "release", version: latest, current: cfg.version ?? null, url: rel.html_url ?? `https://github.com/${REPO}/releases/tag/v${latest}` });
+  ask({ step: "release", version: latest, current: cfg.version ?? null, url: rel.html_url ?? `https://github.com/${REPO}/releases/tag/v${latest}` });
   return latest;
 }
 
@@ -132,13 +149,17 @@ export async function checkRelease({ now = false } = {}) {
  * part of the command text.
  */
 function updateArgv(cfg, version) {
-  const dirs = [cfg.node, cfg.hc, cfg.pi, cfg.claude, cfg.codex].filter((p) => typeof p === "string" && p.includes("/")).map((p) => p.slice(0, p.lastIndexOf("/")));
+  // Windows: the install's Git Bash (config.json "shell"), no /usr/bin/env, as a login shell: Git's /etc/profile
+  // puts its tools (sh, cygpath, sha256sum…) on PATH, which a default Git for Windows leaves out of the user's.
+  // The app home is an argument too, never part of the command text.
+  if (cfg.shell) return [cfg.shell, "-lc", `export HERDR_APP_HOME="$2"; ${cfg.update} --version "$1"`, "sh", version, appHome()];
+  const dirs = [cfg.node, cfg.hc, cfg.pi, cfg.claude, cfg.codex, cfg.agy].filter((p) => typeof p === "string" && p.includes("/")).map((p) => p.slice(0, p.lastIndexOf("/")));
   const path = [...new Set([...dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":");
   return ["/usr/bin/env", `PATH=${path}`, `HERDR_APP_HOME=${appHome()}`, "sh", "-c", `${cfg.update} --version "$1"`, "sh", version];
 }
 
-/** The dialog (an overlay of this mod). */
-export class UpdateDialog {
+/** The question (an overlay of this mod). */
+export class UpdateQuestion {
   constructor(p, cx) {
     this.p = p;
     this.state = "ask"; // ask | running | failed
@@ -170,6 +191,8 @@ export class UpdateDialog {
     if (r.code !== 0) {
       this.state = "failed";
       this.result = { exit: null, terminal: null, error: (r.stderr || r.stdout).trim() };
+      // The next question replaces this window (one key): the notification keeps the error.
+      notify({ title: "herdr-chat", body: `The update to ${this.p.version} didn't start: ${this.result.error || "hc run failed"}`, level: "error", timeout: 0 });
       return cx.notify();
     }
     setShared(RESULT, null);
@@ -208,9 +231,9 @@ export class UpdateDialog {
     let title, body, buttons;
     if (p.step === "restart") {
       title = `herdr-chat ${p.version ?? ""} is installed`.trim();
-      body = [`${p.count} ${p.count === 1 ? "chat still runs" : "chats still run"} the version from before. Restart ${p.count === 1 ? "it" : "them"} to update?`,
-        "Each conversation stays where it is. A chat that's working, or waiting on sub-agents, restarts when it's done."];
-      buttons = [btn("update-later", "Later", false, "later"), btn("update-restart", p.count === 1 ? "Restart chat" : "Restart chats", true, "restart")];
+      body = [`${p.count} ${p.count === 1 ? "chat still runs" : "chats still run"} the version from before. Update ${p.count === 1 ? "it" : "them"}?`,
+        "Each chat restarts when you open it, and its conversation stays. A chat that's working, or waiting on sub-agents, restarts when it's done."];
+      buttons = [btn("update-later", "Later", false, "later"), btn("update-restart", p.count === 1 ? "Update chat" : "Update chats", true, "restart")];
     } else if (this.state === "running") {
       title = `Updating herdr-chat to ${p.version}…`;
       body = ["Your chats keep running. You'll be asked to restart them on the new version."];
@@ -225,10 +248,12 @@ export class UpdateDialog {
       body = [p.current ? `You have ${p.current}.` : "A new version is out."];
       buttons = [btn("update-notes", "What's new", false, "notes"), btn("update-later", "Later", false, "later"), btn("update-go", "Update", true, "update")];
     }
+    // The window has a fixed height: a long body (hc's stderr when an update fails) scrolls, the buttons stay.
     return v_flex().id("update").size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
       .track_focus(handle).on_key_down((e, cx) => { this.key(e, cx); cx.notify(); })
       .child(div().text_size(15).font_semibold().child(title))
-      .children(body.map((b) => div().text_size(12.5).text_color(t.muted).child(b)))
+      .child(v_flex().id("update-body").flex_1().min_h(0).overflow_y_scroll().gap(10)
+        .children(body.map((b) => div().text_size(12.5).text_color(t.muted).child(b))))
       .child(h_flex().pt(6).gap(8).justify_end().children(buttons));
   }
 }

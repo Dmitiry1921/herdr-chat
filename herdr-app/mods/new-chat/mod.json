@@ -1,1 +1,1 @@
-{ "place": "none", "title": "New chat", "focusable": true, "overlay": { "kind": "dialog", "width": 300, "height": 196 } }
+{ "place": "none", "title": "New chat", "focusable": true, "overlay": { "kind": "dialog", "width": 300 } }
