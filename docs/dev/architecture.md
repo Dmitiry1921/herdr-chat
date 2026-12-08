@@ -45,13 +45,19 @@ Herdr tab
 |---|---|
 | `chat` | The chat itself. Only draws and sends ops; slow work goes through the host. Its keys: [`herdr-app/mods/chat/KEYS.md`](../../herdr-app/mods/chat/KEYS.md) |
 | `new-chat` | The launcher (⌘I) and the `new-chat.*` commands. An empty block of it floats in the layout, so those commands reach it. It also asks about updates: a new release, and restarting chats whose host is older than the install (protocol.md v3.5) |
-| `chat-agents` | An install-time copy of Herdr's agents list: a click on a chat sub-agent opens its chat |
+| `chat-agents` | An install-time copy of Herdr's agents list (the `agents` mod, before Herdr 0.1.19): a click on a chat sub-agent opens its chat, and a chat's agent shows as focused while the chat has the keyboard |
+| `chat-side` | The same two changes on an install-time copy of the agents part of Herdr's `sheet-side` sidebar (Herdr 0.1.19+). Only the sidebar's agents block shows it; its other parts stay `sheet-side` |
 | `chat-menu` | An install-time copy of Herdr's right-click menu: Open as chat, Continue as chat |
 
 A mod can't import another, and Herdr restores its shipped mods on every
-start, so `chat-agents` and `chat-menu` are copies made by
+start, so `chat-agents`, `chat-side` and `chat-menu` are copies made by
 [`install/mods.ts`](../../install/mods.ts). The install checks each one first
-and leaves out a copy whose original changed shape.
+and leaves out a copy whose original changed shape. What `chat-agents` and
+`chat-side` change is one file, `herdr-app/mods/chat-rules.js`, copied into
+both. Each overrides only data its base reads: the list it hands `track()`,
+where the focused chat's agent is marked `focused`, and a chat sub-agent's
+click (`peek()` in the `agents` list; a second `on_click` on sheet-side's
+sub-agent row, which replaces the row's own).
 
 ## The hidden host pane
 
@@ -74,7 +80,7 @@ An agent that runs `hc run … pi-chat "<task>"` starts a host in place of a
 TUI (`bin/herdr-chat-subagent`, `host/subagent.ts`). The core records the
 caller as its parent, so the parent's `hc wait`, `hc send`, `hc read` and
 `hc kill` work as with a TUI. The chat opens in a dialog from the agents list
-(`chat-agents`). Design and the experiments behind it:
+(`chat-agents`, `chat-side`). Design and the experiments behind it:
 [research/subagent-chat.md](research/subagent-chat.md).
 
 For you, in the chat: the helper's row in the agents list opens the chat in
@@ -145,10 +151,12 @@ Then:
 Each change is recorded under `data/herdr-chat/` in the app home, so
 `--uninstall` undoes exactly that:
 
-- `mods.ts`: the copies of the shipped agents list and menu;
+- `mods.ts`: the copies of the shipped agents list, `sheet-side` and menu,
+  and `chat-rules.js`;
 - `layout.ts`: the layout on screen if it's yours, else your one copy of
-  Herdr's, else a fresh clone (`layout.clone`). Its `agents` block shows
-  `chat-agents` (what it showed is kept in the block's `props.replaces`),
+  Herdr's, else a fresh clone (`layout.clone`). Its agents block shows
+  `chat-agents`, or `chat-side` where it's `sheet-side`'s agents part (what it
+  showed is kept in the block's `props.replaces`),
   its root `terminal_menu` is `chat-menu`, and its `floating` list gets an
   empty `new-chat` block. A slot another plugin holds is left to it unless
   `--take-agents-slot` / `--take-menu`;

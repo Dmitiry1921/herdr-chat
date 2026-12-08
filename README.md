@@ -161,6 +161,13 @@ another URL with GitHub's release JSON.
 - **Remote Codex.** A chat can drive Codex on another machine with the `remote` prop (an SSH target, e.g. the Herdr machine's host): the host stays on this Mac and talks to the `codex app-server` daemon there over `ssh <target> codex app-server proxy`, so a turn keeps running when the Mac sleeps. Plans of a resumed remote thread aren't read back (its rollout is on that machine).
 - **Run the install again after a Herdr update.** The agents list and the
   right-click menu are copies of Herdr's, made at install time.
+- **Only herdr-chat's agents list highlights the chat you're in.** Herdr's own
+  list and other sidebars don't: Herdr has no way for a chat's pane to stand
+  for its agent's terminal.
+- **The agents list forgets its folds once.** In Herdr 0.1.19+'s sidebar,
+  install and uninstall swap the agents block's mod, and Herdr keeps a mod's
+  state by its name: the Idle group folds again, helpers unfold and the times
+  start over. Pins stay.
 - **Continue as chat on Codex guesses the session** when Codex runs on its
   shared daemon (the default): the newest session in that folder. With
   `codex --no-daemon` it's exact.

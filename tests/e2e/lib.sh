@@ -308,14 +308,15 @@ install_mods() {
   for m in "$REPO"/herdr-app/mods/*/; do
     [ -f "$m/main.js" ] || continue
     local name; name=$(basename "$m")
-    # chat-agents / chat-menu extend the app's shipped agents list and menu: only once the app wrote them (it does at start).
-    case "$name" in chat-agents) [ -f "$HERDR_APP_HOME/mods/agents/main.js" ] || continue ;; chat-menu) [ -f "$HERDR_APP_HOME/mods/menu/main.js" ] || continue ;; esac
+    # chat-agents / chat-side / chat-menu extend the app's shipped agents list, sheet-side and menu: only once the app
+    # wrote them (it does at start), and only a Herdr that ships them (sheet-side: 0.1.19+).
+    case "$name" in chat-agents) [ -f "$HERDR_APP_HOME/mods/agents/main.js" ] || continue ;; chat-side) [ -f "$HERDR_APP_HOME/mods/sheet-side/main.js" ] || continue ;; chat-menu) [ -f "$HERDR_APP_HOME/mods/menu/main.js" ] || continue ;; esac
     mkdir -p "$HERDR_APP_HOME/mods/$name"
     # Files only (no jsconfig/d.ts the app writes); copy then replace keeps reloads atomic enough.
     (cd "$m" && find . -type f ! -name '*.d.ts' ! -name 'jsconfig.json' ! -name 'config.json' | while read -r f; do
       mkdir -p "$HERDR_APP_HOME/mods/$name/$(dirname "$f")"; cp "$f" "$HERDR_APP_HOME/mods/$name/$f"; done)
   done
-  # Their install-time copies of the shipped mods (install/mods.ts, as install.sh makes them).
+  # Their install-time copies of the shipped mods and chat-rules.js (install/mods.ts, as install.sh makes them).
   [ ! -d "$HERDR_APP_HOME/mods/chat-agents" ] || "$NODE" "$REPO/install/mods.ts" bases "$HERDR_APP_HOME/mods" "$HERDR_APP_HOME/mods" >>"$LOG"
   if [ -d "$HERDR_APP_HOME/mods/chat" ]; then
     mkdir -p "$STATE"

@@ -1,29 +1,16 @@
-// chat-agents: Herdr's agents list with one change. A sub-agent that is a chat
-// host (bin/herdr-chat-subagent labels its terminal herdr-chat.chat) opens as the chat,
-// in a dialog where and as large as the peek opens (0.8 × 0.8, dimmed, a click
-// beside it closes it), instead of its TUI peek. Every other row, and every
-// other sub-agent, is the shipped list's.
+// chat-agents: Herdr's agents list (the `agents` mod, the sidebar before Herdr 0.1.19)
+// with chat-rules.js's two changes. chat-side makes them in sheet-side's list.
 //
-// agents-base.js is the shipped mods/agents/main.js, copied at install time
-// (a mod may import only files in its own folder): install/mods.ts checks that
-// it still defines peek() and that a sub-agent row's click goes through it,
-// else it installs nothing. The layout's agents slot points here (install.sh).
+// agents-base.js is the shipped mods/agents/main.js and chat-rules.js is
+// herdr-app/mods/chat-rules.js, both copied at install time (a mod may import only
+// files in its own folder): install/mods.ts checks that the base still defines
+// peek() and that a sub-agent row's click goes through it, and that render() hands
+// agents() to track() before its rows read a.focused, else it installs nothing.
+// The layout's agents slot points here (install.sh).
 
 import Agents from "./agents-base.js";
-import { closeOverlay, nextCommand, openOverlay, props, run, terminals } from "herdr";
-
-let shown = null; // the chat dialog this list opened last
-
-export function openChatPeek(addr) {
-  const t = terminals().find((x) => x.address === addr);
-  const chat = t?.labels?.["herdr-chat.chat"];
-  if (!chat) return false;
-  run("overlay.close", { id: "terminal-peek" }); // a Rust peek open meanwhile
-  if (shown) closeOverlay(shown);
-  const provider = t.labels["herdr-chat.provider"];
-  shown = openOverlay({ mod: "chat", kind: "dialog", width: 0.8, height: 0.8, props: { chat, peek: addr, ...(provider ? { provider } : {}) } });
-  return true;
-}
+import { markFocusedChat, openChatPeek } from "./chat-rules.js";
+import { nextCommand, openOverlay, props } from "herdr";
 
 export default class ChatAgents extends Agents {
   init(p, cx) {
@@ -42,5 +29,10 @@ export default class ChatAgents extends Agents {
 
   peek(addr) {
     if (!openChatPeek(addr)) super.peek(addr);
+  }
+
+  track(list, now) {
+    markFocusedChat(list);
+    super.track(list, now);
   }
 }

@@ -31,12 +31,13 @@
 #   - checks Herdr's and herdr-core's versions against the tested ones
 #     (package.json "herdr"): newer warns, older than the minimum is refused
 #   - runs `herdr-app check` on each mod before changing anything else
-#   - chat-agents and chat-menu get their install-time copy of Herdr's shipped
-#     agents list and right-click menu (install/mods.ts); one whose shipped mod
-#     changed shape is left out, with the reason
+#   - chat-agents, chat-side and chat-menu get their install-time copy of Herdr's
+#     shipped agents list, sheet-side sidebar and right-click menu (install/mods.ts);
+#     one whose shipped mod changed shape is left out, with the reason
 #   - your layout (the personal one on screen, else your copy of Herdr's, else
-#     a clone): its agents block shows chat-agents (a chat sub-agent's click
-#     opens the chat), its root terminal_menu is chat-menu (Open as chat,
+#     a clone): its agents block shows chat-agents, or chat-side where it's
+#     sheet-side's agents part (a chat sub-agent's click opens the chat, a
+#     focused chat's agent is highlighted), its root terminal_menu is chat-menu (Open as chat,
 #     Continue as chat), its floating list gets an empty new-chat block (the
 #     new-chat.* commands); recorded in data/herdr-chat/install-layout.json.
 #     A slot another plugin holds is left to it, with what that costs
@@ -107,7 +108,7 @@ for d in "$ROOT"/herdr-app/mods/*/; do [ -f "$d/mod.json" ] && MODS+=("$(basenam
 ours() { [ ! -e "$1" ] || [ -f "$1/$MARK" ]; }
 
 if [ "$UNINSTALL" = 1 ]; then
-  # The layout first: it must stop naming chat-agents / chat-menu before they go.
+  # The layout first: it must stop naming chat-agents / chat-side / chat-menu before they go.
   node "$ROOT/install/layout.$EXT" uninstall "$APP_HOME" || die "the layout couldn't be restored; nothing else removed"
   for p in $PROVIDERS; do
     f="$TPL_DIR/$p-chat.md"
@@ -165,12 +166,14 @@ for m in "${MODS[@]}"; do
   cp -R "$ROOT/herdr-app/mods/$m" "$STAGE/$m"
   touch "$STAGE/$m/$MARK"
 done
-# chat-agents / chat-menu: the shipped agents list and menu they extend, copied now (install/mods.ts checks them).
+# chat-agents / chat-side / chat-menu: the shipped agents lists and menu they extend, copied now (install/mods.ts checks them).
 bases=$("$NODE" "$ROOT/install/mods.$EXT" bases "$APP_HOME/mods" "$STAGE") || die "install/mods.$EXT failed"
 KEEP=()
 for m in "${MODS[@]}"; do
   why=$("$NODE" -e 'const r=JSON.parse(process.argv[1]); process.stdout.write(r[process.argv[2]] ?? "")' "$bases" "$m")
-  if [ -n "$why" ] && [ "$why" != ok ]; then
+  if [ "${why#absent: }" != "$why" ]; then
+    rm -rf "$STAGE/$m" # what it extends isn't in this Herdr: nothing to say
+  elif [ -n "$why" ] && [ "$why" != ok ]; then
     say "not installing mods/$m: Herdr $APP_VER changed what it copies: $why (sub-agents keep Herdr's own behaviour there; tell herdr-chat which Herdr this was)"
     rm -rf "$STAGE/$m"
   else KEEP+=("$m"); fi
@@ -208,6 +211,7 @@ S_LAYOUT="left as it is (--no-layout)" S_NOTES="none (--no-subagents)" S_TEMPLAT
 if [ "$LAYOUT" = 1 ]; then
   args=()
   has_mod chat-agents || args+=(--no-agents)
+  has_mod chat-side || args+=(--no-side)
   has_mod chat-menu || args+=(--no-menu)
   if out=$("$NODE" "$ROOT/install/layout.$EXT" install "$APP_HOME" --app "$APP" "${args[@]+"${args[@]}"}" "${TAKE[@]+"${TAKE[@]}"}"); then
     printf '%s\n' "$out"

@@ -1,6 +1,8 @@
 // The layout edits that put the chat where a sub-agent's peek opens: the
-// agents slot shows chat-agents (the shipped list, a chat-host sub-agent's
-// click opening the chat), and the root's terminal_menu is chat-menu (Open as
+// agents slot shows chat-agents (Herdr's `agents` list) or chat-side (the
+// agents part of Herdr 0.1.19+'s sheet-side sidebar; its other parts stay
+// sheet-side): a chat-host sub-agent's click opens the chat, and a focused
+// chat's agent is highlighted. The root's terminal_menu is chat-menu (Open as
 // chat in a right-click, e.g. in the Rust peek of the host's transcript).
 // As herdr-gitview does (src/appsetup.rs): Herdr's own layouts can't be edited,
 // so a personal one is: the one on screen when it is personal, else the
@@ -17,7 +19,7 @@
 // only shown copies, so it is what takes new-chat.open|pi|claude|codex (the
 // keys) and new-chat.continue:<terminal> (chat-menu's Continue as chat).
 //
-//   node install/layout.ts install <app home> [--app <herdr-app>] [--no-agents] [--no-menu] [--no-commands]
+//   node install/layout.ts install <app home> [--app <herdr-app>] [--no-agents] [--no-side] [--no-menu] [--no-commands]
 //                                  [--take-agents-slot] [--take-menu] [--record <file>]
 //   node install/layout.ts uninstall <app home> [--record <file>]
 import { execFileSync } from "node:child_process";
@@ -27,6 +29,13 @@ import { replaceFile } from "./file.ts";
 
 type Json = any;
 export const AGENTS_MOD = "chat-agents";
+export const SIDE_MOD = "chat-side";
+/** The shipped agents lists herdr-chat extends, and which of its mods takes each one's block. */
+const SLOTS = [
+  { mod: AGENTS_MOD, want: "agents", is: (c: Json) => c?.mod === "agents" && !c.props?.sortMenu },
+  { mod: SIDE_MOD, want: "side", is: (c: Json) => c?.mod === "sheet-side" && c.props?.part === "agents" },
+] as const;
+const ours = (c: Json) => SLOTS.some((s) => c?.mod === s.mod);
 export const MENU_MOD = "chat-menu";
 export const COMMANDS = { id: "new-chat-commands", edge: "bottom", align: "start", content: { mod: "new-chat", props: { role: "commands" } } };
 const isCommands = (f: Json) => f?.id === COMMANDS.id && f?.content?.mod === "new-chat" && f?.content?.props?.role === "commands";
@@ -50,28 +59,33 @@ function walk(n: Json, fn: (n: Json) => void): void {
 }
 
 /** Pure: point the agents slot and terminal_menu at ours; another plugin's only with `take`. `menuWas`: terminal_menu before (null: unset). */
-export function patchLayout(layout: Json, want: { agents: boolean; menu: boolean; commands?: boolean; take?: { agents?: boolean; menu?: boolean } }): Patched {
+export function patchLayout(layout: Json, want: { agents: boolean; side?: boolean; menu: boolean; commands?: boolean; take?: { agents?: boolean; menu?: boolean } }): Patched {
   const out: Patched = { agents: "skipped", menu: "skipped", commands: "skipped" };
-  if (want.agents) {
-    // The agents slot: Herdr's list, else a block another plugin put in its place
-    // (what it replaced in props.replaces, gitview's convention, or the shipped id).
-    let shipped: Json = null, other: Json = null, ours = false;
-    walk(layout, (n) => {
-      const c = n.content;
-      if (c?.mod === AGENTS_MOD) ours = true;
-      else if (c?.mod === "agents" && !c.props?.sortMenu && (!shipped || n.id === "agents")) shipped = n;
-      else if (c?.mod && (c.props?.replaces?.mod === "agents" || n.id === "agents") && !other) other = n;
-    });
-    if (ours) out.agents = "already";
+  const wanted = SLOTS.filter((s) => (s.want === "agents" ? want.agents : want.side));
+  if (wanted.length) {
+    // The agents slot: one of Herdr's lists we extend, else a block another plugin put in
+    // its place (what it replaced in props.replaces, gitview's convention, or the shipped id).
+    const blocks: Json[] = [];
+    walk(layout, (n) => { if (n.content?.mod) blocks.push(n); });
+    const slotOf = (c: Json) => SLOTS.find((s) => s.is(c));
+    const pick = (ns: Json[]) => ns.find((n) => n.id === "agents") ?? ns[0];
+    const shipped = pick(blocks.filter((n) => slotOf(n.content)));
+    const other = blocks.find((n) => !ours(n.content) && !slotOf(n.content) && (slotOf(n.content.props?.replaces) || n.id === "agents"));
+    const otherSlot = slotOf(other?.content.props?.replaces) ?? SLOTS[0];
+    if (blocks.some((n) => ours(n.content))) out.agents = "already";
     else if (shipped) {
-      const old = shipped.content;
-      shipped.content = { mod: AGENTS_MOD, props: { ...(old.props ?? {}), replaces: old } };
-      out.agents = "changed";
+      const slot = slotOf(shipped.content)!;
+      if (wanted.includes(slot)) {
+        const old = shipped.content;
+        shipped.content = { mod: slot.mod, props: { ...(old.props ?? {}), replaces: old } };
+        out.agents = "changed";
+      }
     } else if (!other) out.agents = "noslot";
-    else {
+    else if (wanted.includes(otherSlot)) {
       out.agentsHolder = other.content.mod;
       if (want.take?.agents) {
-        other.content = { mod: AGENTS_MOD, props: { replaces: other.content } }; // its props are the other mod's
+        // Its props are the other mod's; chat-side shows sheet-side's agents part.
+        other.content = { mod: otherSlot.mod, props: { ...(otherSlot.mod === SIDE_MOD ? { part: "agents" } : {}), replaces: other.content } };
         out.agents = "changed";
       } else out.agents = "taken";
     }
@@ -103,7 +117,7 @@ export function restoreLayout(layout: Json, menuWas?: string | null, floatingAdd
   let changed = false;
   walk(layout, (n) => {
     const c = n.content;
-    if (c?.mod === AGENTS_MOD && c.props?.replaces) {
+    if (ours(c) && c.props?.replaces) {
       n.content = c.props.replaces;
       changed = true;
     }
@@ -170,7 +184,7 @@ function editJson(path: string, edit: (v: Json) => boolean): boolean {
 type InstallRecord = { layouts: { [name: string]: { menuWas?: string | null; floatingAdded?: boolean } } };
 const readRecord = (f: string): InstallRecord => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return { layouts: {} }; } };
 
-export function install(home: string, o: { app: string | null; agents: boolean; menu: boolean; commands?: boolean; take?: { agents?: boolean; menu?: boolean }; record: string }): string[] {
+export function install(home: string, o: { app: string | null; agents: boolean; side?: boolean; menu: boolean; commands?: boolean; take?: { agents?: boolean; menu?: boolean }; record: string }): string[] {
   const say: string[] = [];
   const shipped = shippedLayouts(home);
   const shown = shownLayout(home, o.app);
@@ -193,7 +207,7 @@ export function install(home: string, o: { app: string | null; agents: boolean; 
   }
   let r: Patched = { agents: "skipped", menu: "skipped", commands: "skipped" };
   editJson(join(home, "layouts", `${name}.json`), (l) => {
-    r = patchLayout(l, { agents: o.agents, menu: o.menu, commands: o.commands ?? true, take: o.take });
+    r = patchLayout(l, { agents: o.agents, side: o.side ?? true, menu: o.menu, commands: o.commands ?? true, take: o.take });
     return r.agents === "changed" || r.menu === "changed" || r.commands === "changed";
   });
   if (r.menu === "changed" || r.commands === "changed") {
@@ -210,7 +224,7 @@ export function install(home: string, o: { app: string | null; agents: boolean; 
   const agents = {
     changed: `the agents list opens a chat sub-agent as the chat${r.agentsHolder ? ` (${giveBack(r.agentsHolder)})` : ""}`,
     already: "the agents list already opens chat sub-agents as chats",
-    noslot: "no agents block (a mod `agents`): left as it is",
+    noslot: "no agents block herdr-chat extends (Herdr's `agents` list or sheet-side's agents part): left as it is",
     taken: "the agents block is another plugin's (below)",
     skipped: "agents list left as it is",
   }[r.agents];
@@ -244,12 +258,12 @@ if (import.meta.main) {
   const flag = (f: string) => rest.includes(f);
   const value = (f: string) => { const i = rest.indexOf(f); return i >= 0 ? rest[i + 1] ?? null : null; };
   if (!home || (cmd !== "install" && cmd !== "uninstall")) {
-    process.stderr.write("usage: node install/layout.ts install|uninstall <app home> [--app <herdr-app>] [--no-agents] [--no-menu] [--no-commands] [--take-agents-slot] [--take-menu] [--record <file>]\n");
+    process.stderr.write("usage: node install/layout.ts install|uninstall <app home> [--app <herdr-app>] [--no-agents] [--no-side] [--no-menu] [--no-commands] [--take-agents-slot] [--take-menu] [--record <file>]\n");
     process.exit(2);
   }
   const record = value("--record") ?? join(home, "data", "herdr-chat", "install-layout.json");
   try {
-    const lines = cmd === "install" ? install(home, { app: value("--app"), agents: !flag("--no-agents"), menu: !flag("--no-menu"), commands: !flag("--no-commands"), take: { agents: flag("--take-agents-slot"), menu: flag("--take-menu") }, record }) : uninstall(home, record);
+    const lines = cmd === "install" ? install(home, { app: value("--app"), agents: !flag("--no-agents"), side: !flag("--no-side"), menu: !flag("--no-menu"), commands: !flag("--no-commands"), take: { agents: flag("--take-agents-slot"), menu: flag("--take-menu") }, record }) : uninstall(home, record);
     for (const l of lines) process.stdout.write(`herdr-chat: ${l}\n`);
   } catch (e) {
     process.stderr.write(`herdr-chat: layout: ${e instanceof Error ? e.message : e}\n`);
